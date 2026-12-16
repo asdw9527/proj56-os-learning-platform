@@ -83,7 +83,10 @@ function timelineView(trace, focusEvent) {
     const focused = controls.find(c => c.dataset.eventId === focusEvent);
     if (focused) {
       focused.click();
-      requestAnimationFrame(() => focused.scrollIntoView({ block: "nearest", inline: "nearest" }));
+      requestAnimationFrame(() => {
+        focused.focus({ preventScroll: true });
+        focused.scrollIntoView({ block: "nearest", inline: "nearest" });
+      });
     }
   };
 
@@ -106,14 +109,20 @@ function timelineView(trace, focusEvent) {
   return view;
 }
 
-function evidenceFor(trace, checkId) {
-  const events = trace.timeline || [];
-  if (checkId === "children_reaped") return events.find(e => e.kind === "reap") || events.find(e => e.kind === "spawn");
-  if (checkId === "child_created") return events.find(e => e.kind === "spawn");
-  if (checkId?.startsWith("file_")) return events.find(e => /\bdemo\.txt\b/.test(e.args || ""));
-  if (checkId?.startsWith("pipe_")) return events.find(e => e.syscall === "pipe2" || e.syscall === "pipe");
-  return events.find(e => e.kind === "error" || e.kind === "blocked" || e.kind === "signal") ||
-    events.find(e => e.kind === "io" || e.kind === "write");
+function evidenceLinks(trace, ids, onSelect) {
+  if (!Array.isArray(ids) || !ids.length) return null;
+  const events = new Map((trace.timeline || []).map(event => [event.id, event]));
+  const links = el("small");
+  for (const id of new Set(ids)) {
+    const event = events.get(id);
+    if (!event) continue;
+    const label = eventLabels[event.kind] || event.syscall;
+    const target = event.child_pid ? "子进程 " + event.child_pid : "PID " + event.pid;
+    const link = button(label + " · " + target, () => onSelect(id), "text-button");
+    link.setAttribute("aria-label", "查看" + label + "轨迹 · " + target);
+    links.append(link, " ");
+  }
+  return links.childElementCount ? links : null;
 }
 
 function renderResult(data, container) {
@@ -170,7 +179,6 @@ function renderResult(data, container) {
       const primaryCase = cases.find(current => current.id === overall.primary_case) || cases[0];
       const primaryTrace = primaryCase.trace_summary || {};
       const firstFailed = (primaryTrace.grading_checks || []).find(check => check.outcome === "failed");
-      const evidence = evidenceFor(primaryTrace, firstFailed?.id);
       const hints = data.ai_feedback || {};
       const accordion = el("div", undefined, "hints");
       [["现象", "level_1_symptom"], ["原理", "level_2_concept"], ["排查方向", "level_3_direction"]].forEach(([label, key], index) => {
@@ -178,19 +186,24 @@ function renderResult(data, container) {
         const section = el("details");
         section.open = index === 0;
         section.append(el("summary", (index + 1) + " · " + label), el("p", hints[key]));
-        if (evidence) section.append(button("查看用例轨迹", () => {
+        const evidence = evidenceLinks(primaryTrace, hints.evidence_ids?.[key], id => {
           select.value = primaryCase.id;
-          changeTab(1, evidence.id);
-        }, "text-button"));
-        if (!evidence && firstFailed) section.append(button("查看判分依据", () => {
+          changeTab(1, id);
+        });
+        if (evidence) section.append(evidence);
+        else if (firstFailed) section.append(button("查看判分依据", () => {
           select.value = primaryCase.id;
           changeTab(0);
         }, "text-button"));
         accordion.append(section);
       });
       if (accordion.childElementCount) {
-        content.append(el("p", "提示基于「" + primaryCase.title + "」" +
-          (hints.source === "rule_fallback" ? " · 本地规则" : ""), "muted"), accordion);
+        const source = hints.source || "";
+        let sourceLabel = "";
+        if (source === "rule_fallback") sourceLabel = "本地规则";
+        else if (source.startsWith("llm:")) sourceLabel = "AI 模型 " + source.slice(4);
+        const caseLabel = "提示基于「" + primaryCase.title + "」";
+        content.append(el("p", sourceLabel ? caseLabel + " · " + sourceLabel : caseLabel, "muted"), accordion);
       } else content.append(el("p", "这次提交没有保存提示。", "muted"));
       return;
     }
@@ -201,6 +214,8 @@ function renderResult(data, container) {
       row.dataset.outcome = check.outcome;
       row.append(el("strong", outcomes[check.outcome] || check.outcome), el("span", check.label));
       if (check.detail) row.append(el("small", check.detail));
+      const evidence = evidenceLinks(trace, check.evidence_ids, id => changeTab(1, id));
+      if (evidence) row.append(evidence);
       list.append(row);
     });
     content.append(list);
@@ -284,6 +299,7 @@ function selectProblem() {
   byId("labTitle").textContent = currentProblem.title;
   byId("labCategory").textContent = currentProblem.category;
   byId("labDescription").textContent = currentProblem.description;
+  byId("labAssessment").textContent = currentProblem.assessment_scope || "";
   textList("labObjectives", currentProblem.objectives || []);
   textList("labRequirements", currentProblem.requirements || []);
   textList("labCheckpoints", currentProblem.checkpoints || []);

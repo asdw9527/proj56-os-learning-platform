@@ -24,6 +24,7 @@ class OSProblem:
     requirements: tuple[str, ...] = ()
     checkpoints: tuple[str, ...] = ()
     reference_code: str = ""
+    assessment_scope: str = ""
 
 
 def _line_case(case_id: str, title: str, line: str, prefix: str) -> LabCase:
@@ -39,6 +40,29 @@ PIPE_CASES = (
     _line_case("sample", "父子进程传输短消息", "PING_IPC", "RECV"),
     _line_case("long_line", "含空格的多段消息", "A pipe is a byte stream. " * 4 + "End.", "RECV"),
     _line_case("empty_line", "无数据时读到 EOF", "", "RECV"),
+)
+
+COUNT_CASES = (
+    LabCase("sample", "两线程各累加一万次", "10000\n", "COUNT=20000"),
+    LabCase("single", "每线程只更新一次", "1\n", "COUNT=2"),
+    LabCase("different_count", "变更循环次数", "307\n", "COUNT=614"),
+)
+MEMORY_CASES = (
+    LabCase("sample", "计算前一百个正整数的和", "100\n", "SUM=5050"),
+    LabCase("empty", "没有数组元素", "0\n", "SUM=0"),
+    LabCase("single", "仅一个数组元素", "1\n", "SUM=1"),
+    LabCase("upper_bound", "最大数组长度", "10000\n", "SUM=50005000"),
+)
+ROUND_ROBIN_CASES = (
+    LabCase("sample", "时间片中与边界处到达", "3 2\n0 5\n1 2\n2 1\n", "RUN=1,1,2,2,3,1,1,1\nDONE=8,4,5"),
+    LabCase("one_tick", "时间片为一个时刻，且同时到达", "3 1\n0 3\n0 2\n1 2\n", "RUN=1,2,3,1,2,3,1\nDONE=7,5,6"),
+    LabCase("idle_gap", "首次到达之前和两次到达之间空闲", "2 5\n2 1\n5 2\n", "RUN=0,0,1,0,0,2,2\nDONE=3,7"),
+    LabCase("unordered_arrivals", "任务到达次序有别于输入行序", "3 2\n3 1\n0 3\n0 2\n", "RUN=2,2,3,3,2,1\nDONE=6,5,4"),
+)
+LOCK_ORDER_CASES = (
+    LabCase("sample", "两个工作线程各执行三次", "3\n", "DONE=6"),
+    LabCase("single", "两个工作线程各执行一次", "1\n", "DONE=2"),
+    LabCase("contention", "重复成对更新两个资源", "401\n", "DONE=802"),
 )
 
 
@@ -79,6 +103,7 @@ PROBLEMS: dict[str, OSProblem] = {
         description="使用 fork() 创建子进程输出 'CHILD_DONE'，父进程使用 waitpid() 正确回收子进程后输出 'PARENT_DONE'。",
         expected_stdout="CHILD_DONE\nPARENT_DONE",
         requires_child_reaping=True,
+        assessment_scope="核对程序输出，并按 PID 检查子进程写入、父进程成功回收同一子进程、父进程写入的顺序。输出轨迹记录数据实际写入标准输出的时刻。",
         objectives=("区分 fork 在父进程与子进程中的返回值", "理解等待、子进程退出与回收的顺序"),
         requirements=("子进程先输出 CHILD_DONE", "父进程回收直接子进程之后输出 PARENT_DONE"),
         checkpoints=("辨认系统轨迹中的创建记录和返回的子进程 PID", "对照 wait4 的完成记录，解释父进程何时可以继续"),
@@ -104,10 +129,13 @@ int main(void) {
         id="thread_mutex_sync",
         title="实验2：多线程共享计数与互斥",
         category="同步互斥",
-        description="创建两个线程，各对共享计数器累加 10000 次。用互斥锁保护共享更新，等待两个线程结束后输出 'COUNT=20000'。",
-        expected_stdout="COUNT=20000",
+        description="读入整数 n（1 至 10000）。创建两个线程，各对共享计数器累加 n 次。用互斥锁保护共享更新，等待两个线程结束后输出 COUNT=<最终计数>。",
+        expected_stdout=COUNT_CASES[0].expected_stdout,
+        stdin_data=COUNT_CASES[0].stdin_data,
+        cases=COUNT_CASES,
+        assessment_scope="自动检查不同输入下的计数，以及主线程成功创建两个工作线程的轨迹。互斥锁保护的范围和线程合并顺序由学习者结合源码自查。",
         objectives=("识别共享写入形成的临界区", "区分互斥锁和等待线程退出的作用"),
-        requirements=("两个线程各完成 10000 次累加", "更新共享计数器时持有互斥锁", "等待两个线程都完成再输出"),
+        requirements=("两个线程各完成 n 次累加", "更新共享计数器时持有互斥锁", "等待两个线程都完成再输出"),
         checkpoints=("说明哪些读写需要放入临界区", "结合超时和阻塞轨迹排查忘记释放锁的情况"),
         starter_code=r'''#include <pthread.h>
 #include <stdio.h>
@@ -122,7 +150,11 @@ void *worker(void *arg) {
 }
 
 int main(void) {
+    int iterations;
+    if (scanf("%d", &iterations) != 1 || iterations < 1 || iterations > 10000)
+        return 1;
     // TODO: 创建两个工作线程、检查错误并等待它们结束。
+    // 将 iterations 传给两个线程，并在两个线程退出前保留它。
     printf("COUNT=%d\n", counter);
     return 0;
 }
@@ -132,16 +164,22 @@ int main(void) {
         id="mem_safe_alloc",
         title="实验3：动态内存分配与越界防护",
         category="内存管理",
-        description="动态分配整型数组存储 1..100 并求和，释放内存后将指针置空，输出 'SUM=5050'。",
-        expected_stdout="SUM=5050",
+        description="读入 n（0 至 10000）。动态分配容纳 n 个整数的数组，存储 1 至 n 并求和，输出 SUM=<结果>。空数组的和为 0。",
+        expected_stdout=MEMORY_CASES[0].expected_stdout,
+        stdin_data=MEMORY_CASES[0].stdin_data,
+        cases=MEMORY_CASES,
+        assessment_scope="自动检查普通、空数组、单元素及最大长度，并用编译器插桩检测运行中触发的非法访问和未定义行为。释放内存和置空指针仍需结合源码检查。",
         objectives=("理解动态内存的分配、访问和释放", "建立有效下标与循环边界之间的对应关系"),
-        requirements=("检查分配结果后再访问内存", "填入 1 至 100 并求和", "释放内存后将指针置空"),
-        checkpoints=("在运行前写出首个和最后一个有效下标", "分辨段错误给出的现象与具体越界位置"),
+        requirements=("对空数组返回 0", "检查分配结果后填入 1 至 n 并求和", "释放内存后将指针置空"),
+        checkpoints=("在运行前写出首个和最后一个有效下标", "说明为什么一次合法的 malloc 未必对应新的 mmap"),
         starter_code=r'''#include <stdio.h>
 #include <stdlib.h>
 
 int main(void) {
-    // TODO: 分配 100 个 int，检查分配结果。
+    int n;
+    if (scanf("%d", &n) != 1 || n < 0 || n > 10000)
+        return 1;
+    // TODO: 处理 n 为 0 的输入，再按需分配 n 个 int。
     // TODO: 填充数组、求和并按题目格式输出。
     // TODO: 释放数组并清除指针。
     return 1;
@@ -201,6 +239,97 @@ int main(void) {
     // TODO: 创建管道和子进程，区分父进程与子进程的分支。
     // TODO: 父进程写入消息并关闭端点，然后回收子进程。
     // TODO: 子进程关闭不用的端点，读取到 EOF，按要求输出。
+    return 1;
+}
+''',
+    ),
+    "sched_round_robin": OSProblem(
+        id="sched_round_robin",
+        title="实验6：轮转调度与时间片",
+        category="处理机调度",
+        description=(
+            "在用户态模拟一颗 CPU 的轮转调度。第一行输入任务数 n（1 至 8）和时间片 q（1 至 8），"
+            "随后 n 行各输入到达时刻（0 至 20）和所需 CPU 时刻数（1 至 8）。"
+            "任务编号由输入行决定，从 1 开始。同一时刻到达的任务按编号入队。"
+            "输出 RUN=<从时刻 0 开始每个时刻的任务编号，逗号分隔，空闲记 0> 和 "
+            "DONE=<按任务编号列出的完成时刻，逗号分隔> 两行。"
+        ),
+        expected_stdout=ROUND_ROBIN_CASES[0].expected_stdout,
+        stdin_data=ROUND_ROBIN_CASES[0].stdin_data,
+        cases=ROUND_ROBIN_CASES,
+        assessment_scope="自动比较模拟的 CPU 分配序列与任务完成时刻。运行轨迹展示模拟程序自身的系统调用。",
+        objectives=("用就绪队列描述任务到达、运行与重新排队", "区分时间片结束与任务运行结束"),
+        requirements=(
+            "到达的新任务进入队尾，正在运行的任务继续使用剩余时间片",
+            "每个时刻先收录新到达任务，再把上一时间片用完且尚未完成的任务放入队尾",
+            "任务在时刻 t 使用最后一个 CPU 时刻后，完成时刻为 t+1",
+        ),
+        checkpoints=("逐时刻手工画出就绪队列，核对同到达时刻的排序", "比较时间片为 1 与大于任务所需时刻数的序列"),
+        starter_code=r'''#include <stdio.h>
+
+#define MAX_TASKS 8
+
+struct task {
+    int arrival;
+    int remaining;
+    int done;
+};
+
+int main(void) {
+    struct task tasks[MAX_TASKS] = {0};
+    int count, quantum;
+    if (scanf("%d %d", &count, &quantum) != 2 ||
+        count < 1 || count > MAX_TASKS || quantum < 1 || quantum > 8)
+        return 1;
+    for (int i = 0; i < count; i++) {
+        if (scanf("%d %d", &tasks[i].arrival, &tasks[i].remaining) != 2)
+            return 1;
+    }
+    // TODO: 维护就绪队列，记录每个时刻执行的任务。
+    // TODO: 输出 RUN 和 DONE 两行。
+    return 1;
+}
+''',
+    ),
+    "thread_lock_order": OSProblem(
+        id="thread_lock_order",
+        title="实验7：双锁顺序与循环等待",
+        category="死锁与并发",
+        description=(
+            "读入 n（1 至 1000）。用两个 POSIX 互斥锁分别保护两个共享资源，创建两个工作线程。"
+            "每个线程重复 n 次成对更新两个资源，各累加 1。每次更新需要同时持有两把锁。"
+            "主线程回收两个工作线程，确认两个资源计数相同，再输出 DONE=<共同计数>。"
+        ),
+        expected_stdout=LOCK_ORDER_CASES[0].expected_stdout,
+        stdin_data=LOCK_ORDER_CASES[0].stdin_data,
+        cases=LOCK_ORDER_CASES,
+        assessment_scope="自动检查输入对应的完成计数、主线程创建两个工作线程和在时限内完成。锁获取顺序和临界区由学习者结合源码检查。",
+        objectives=("理解互斥锁持有与等待之间的依赖", "用统一加锁顺序消除这一场景的循环等待"),
+        requirements=("两个工作线程使用同一锁顺序", "在同时持有两把锁时更新两个资源", "完成后释放两把锁并由主线程核对结果"),
+        checkpoints=("用两线程相反获取锁的示例画出依赖环", "观察超时前多个线程的 futex 等待，并对照源码找到各自持有的锁"),
+        starter_code=r'''#include <pthread.h>
+#include <stdio.h>
+
+static pthread_mutex_t lock_a = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t lock_b = PTHREAD_MUTEX_INITIALIZER;
+static int resource_a;
+static int resource_b;
+
+static void *worker(void *arg) {
+    int iterations = *(const int *)arg;
+    for (int i = 0; i < iterations; i++) {
+        // TODO: 两个线程按同样顺序获取锁。
+        // TODO: 成对更新 resource_a、resource_b 后释放锁。
+    }
+    return NULL;
+}
+
+int main(void) {
+    int iterations;
+    if (scanf("%d", &iterations) != 1 || iterations < 1 || iterations > 1000)
+        return 1;
+    // TODO: 启动两个线程，并将 iterations 的地址传给它们。
+    // TODO: 等待两个线程，核对两个资源后输出 DONE。
     return 1;
 }
 ''',

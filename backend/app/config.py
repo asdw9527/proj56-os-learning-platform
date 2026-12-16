@@ -1,16 +1,18 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     database_url: str = "sqlite:///./os_learning.db"
     sandbox_image: str = "proj56-os-sandbox:latest"
-    sandbox_timeout_sec: int = 5
-    sandbox_max_concurrency: int = 4
+    sandbox_timeout_sec: int = Field(default=5, ge=1, le=30)
+    sandbox_max_concurrency: int = Field(default=4, ge=1, le=32)
     teacher_token: str = ""
 
     llm_base_url: str = "https://api.deepseek.com/v1"
     llm_api_key: str = ""
     llm_model: str = "deepseek-chat"
+    llm_timeout_sec: float = Field(default=8, ge=1, le=30)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

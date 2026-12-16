@@ -11,8 +11,10 @@ const statusLabels = {
 const issueLabels = {
   POSSIBLE_UNREAPED_CHILD_PROCESS: '子进程未见回收',
   POSSIBLE_MUTEX_DEADLOCK: '疑似互斥锁阻塞',
+  FUTEX_WAIT_TIMEOUT: '线程等待超时（futex）',
   POSSIBLE_PIPE_OR_IO_BLOCKING: '疑似管道或 I/O 阻塞',
   POSSIBLE_WAIT_DEADLOCK: '疑似等待阻塞',
+  PROCESS_WAIT_TIMEOUT: '等待子进程超时',
   EXECUTION_TIMEOUT: '执行超时',
   MEMORY_SEGFAULT: '内存访问异常',
   MEMORY_ABORT_OR_ASSERT_FAIL: '程序中止或断言失败',

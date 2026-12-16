@@ -30,9 +30,11 @@ class _ExecOutput:
     stdout_truncated: bool
 
 
-def _exec_bounded(container, command: list[str], stdout_limit: int, stderr_limit: int) -> _ExecOutput:
+def _exec_bounded(
+    container, command: list[str], stdout_limit: int, stderr_limit: int, *, user: str = ""
+) -> _ExecOutput:
     api = container.client.api
-    exec_id = api.exec_create(container.id, command)["Id"]
+    exec_id = api.exec_create(container.id, command, user=user)["Id"]
     stdout = bytearray()
     stderr = bytearray()
     stdout_truncated = False
@@ -72,7 +74,9 @@ def _write_file(container, path: str, contents: str) -> None:
         raise DockerException(f"无法写入沙箱工作区：{result.stderr.strip()}")
 
 
-def run_in_sandbox(source_code: str, stdin_data: str = "", timeout_sec: int | None = None) -> SandboxResult:
+def run_in_sandbox(
+    source_code: str, stdin_data: str = "", timeout_sec: int | None = None, *, check_memory: bool = False
+) -> SandboxResult:
     timeout = timeout_sec or settings.sandbox_timeout_sec
     client = None
     container = None
@@ -84,13 +88,15 @@ def run_in_sandbox(source_code: str, stdin_data: str = "", timeout_sec: int | No
             network_disabled=True,
             read_only=True,
             tmpfs={
-                "/work": "rw,exec,nosuid,nodev,size=32m,uid=1000,gid=1000,mode=0700",
+                "/work": "rw,exec,nosuid,nodev,size=32m,uid=1000,gid=1000,mode=0711",
                 "/tmp": "rw,noexec,nosuid,nodev,size=8m,mode=1777",
+                "/mnt": "rw,noexec,nosuid,nodev,size=4m,uid=0,gid=0,mode=0700",
             },
             mem_limit="128m",
             nano_cpus=500_000_000,  # 0.5 vCPU
             pids_limit=64,          # 防 Fork 炸弹
             cap_drop=["ALL"],
+            cap_add=["SETUID", "SETGID", "SYS_PTRACE", "KILL"],
             security_opt=["no-new-privileges=true"],
             working_dir="/work",
             user="runner",
@@ -102,43 +108,51 @@ def run_in_sandbox(source_code: str, stdin_data: str = "", timeout_sec: int | No
         _write_file(container, "/work/input.txt", stdin_data)
 
         # 1. 编译阶段
+        instrumentation = [
+            "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-pie", "-no-pie"
+        ] if check_memory else []
         comp_res = _exec_bounded(
             container,
-            ["gcc", "-O0", "-g", "-Wall", "/work/main.c", "-pthread", "-o", "/work/app"],
+            ["timeout", "-k", "1s", "12s", "gcc", "-O0", "-g", "-Wall", *instrumentation,
+             "/work/main.c", "-pthread", "-o", "/work/app"],
             stdout_limit=4_000,
             stderr_limit=4_000,
         )
         comp_out = comp_res.stdout + comp_res.stderr
         if comp_res.exit_code != 0:
+            if comp_res.exit_code in (124, 137):
+                comp_out = (comp_out + "\n编译超过时间限制。").strip()
             return SandboxResult(
                 status="COMPILE_ERROR",
                 compile_output=comp_out[:4000],
                 exit_code=comp_res.exit_code,
             )
 
-        # 2. strace 观测运行阶段（timeout 退出码 124 表示超时）
+        # strace 以独立身份保存轨迹，学生程序通过 -u 以 runner 身份执行。
         run_res = _exec_bounded(
             container,
             [
                 "bash",
                 "-c",
-                'exec timeout -k 1s "$1" strace -f -tt -T '
+                'export ASAN_OPTIONS=detect_leaks=0; exec timeout -k 1s "$1" strace -f -tt -T '
                 "-e trace=process,file,memory,ipc,desc,signal,futex,clock_nanosleep,nanosleep "
-                "-o /work/trace.log /work/app < /work/input.txt",
+                "-u runner -o /mnt/trace.log /work/app < /work/input.txt",
                 "sandbox-runner",
                 f"{timeout}s",
             ],
             stdout_limit=8_000,
             stderr_limit=4_000,
+            user="0:0",
         )
         exit_code = run_res.exit_code
         timed_out = exit_code in (124, 137)
 
         trace_res = _exec_bounded(
             container,
-            ["timeout", "-k", "1s", "2s", "head", "-c", "120001", "--", "/work/trace.log"],
+            ["timeout", "-k", "1s", "2s", "head", "-c", "120001", "--", "/mnt/trace.log"],
             stdout_limit=120_000,
             stderr_limit=1_000,
+            user="0:0",
         )
         if trace_res.exit_code != 0 or not trace_res.stdout:
             return SandboxResult(

@@ -8,14 +8,15 @@ from app.strace_parser import MAX_TIMELINE_EVENTS, parse_strace_log
 
 
 class TestStraceParser(unittest.TestCase):
-    def test_detect_mutex_deadlock(self):
+    def test_records_futex_wait_during_timeout(self):
         log = """[pid 101] 10:00:01.000100 openat(AT_FDCWD, "/lib/x86_64-linux-gnu/libc.so.6", O_RDONLY) = 3 <0.000010>
 [pid 101] 10:00:01.000500 futex(0x55a1, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
 [pid 102] 10:00:01.000510 futex(0x55a2, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
 """
         summary = parse_strace_log(log, timed_out=True, exit_code=124)
         self.assertIn("EXECUTION_TIMEOUT", summary.diagnostic_tags)
-        self.assertIn("POSSIBLE_MUTEX_DEADLOCK", summary.diagnostic_tags)
+        self.assertIn("FUTEX_WAIT_TIMEOUT", summary.diagnostic_tags)
+        self.assertNotIn("POSSIBLE_MUTEX_DEADLOCK", summary.diagnostic_tags)
         self.assertEqual(summary.filtered_syscalls, 0)  # libc 加载噪声应被过滤
 
     def test_detect_segfault_and_file_error(self):
@@ -47,7 +48,7 @@ class TestStraceParser(unittest.TestCase):
         summary = parse_strace_log(log, timed_out=True, exit_code=124)
         self.assertEqual(summary.syscall_counts, {"execve": 1, "futex": 2, "read": 1})
         self.assertEqual([(item["pid"], item["syscall"]) for item in summary.unfinished_tail], [("103", "futex")])
-        self.assertIn("POSSIBLE_MUTEX_DEADLOCK", summary.diagnostic_tags)
+        self.assertIn("FUTEX_WAIT_TIMEOUT", summary.diagnostic_tags)
         self.assertNotIn("POSSIBLE_PIPE_OR_IO_BLOCKING", summary.diagnostic_tags)
 
     def test_timeout_keeps_interrupted_wait_as_blocking_evidence(self):
@@ -58,7 +59,12 @@ class TestStraceParser(unittest.TestCase):
         summary = parse_strace_log(log, timed_out=True, exit_code=124)
         self.assertEqual(summary.syscall_counts["wait4"], 1)
         self.assertEqual(summary.unfinished_tail[0]["pid"], "101")
-        self.assertIn("POSSIBLE_WAIT_DEADLOCK", summary.diagnostic_tags)
+        self.assertIn("PROCESS_WAIT_TIMEOUT", summary.diagnostic_tags)
+
+    def test_unfinished_futex_wake_does_not_indicate_wait(self):
+        log = "[pid 101] 10:00:01.000100 futex(0x55a1, FUTEX_WAKE_PRIVATE, 2 <unfinished ...>"
+        summary = parse_strace_log(log, timed_out=True, exit_code=124)
+        self.assertEqual(summary.diagnostic_tags, ["EXECUTION_TIMEOUT"])
 
     def test_tracks_direct_clone_child_and_resumed_reaping(self):
         log = """100 10:00:01.000100 execve("/work/app", ["/work/app"], 0x7ff) = 0 <0.000025>

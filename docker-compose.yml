@@ -1,47 +1,53 @@
 services:
   db:
     image: postgres:15-alpine
-    container_name: proj56-db
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-osuser}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ospass}
       POSTGRES_DB: ${POSTGRES_DB:-os_learning}
-    ports:
-      - "5432:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U osuser -d os_learning"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 2s
+      timeout: 3s
+      retries: 20
 
   sandbox-builder:
     build:
       context: ./sandbox
       dockerfile: Dockerfile
-    image: ${SANDBOX_IMAGE:-proj56-os-sandbox:latest}
+    image: ${SANDBOX_IMAGE:-${COMPOSE_PROJECT_NAME}-os-sandbox:latest}
     command: ["true"]
 
   backend:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    container_name: proj56-backend
     depends_on:
       db:
         condition: service_healthy
       sandbox-builder:
         condition: service_completed_successfully
-    env_file:
-      - .env
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://osuser:ospass@db:5432/os_learning}
-      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-proj56-os-sandbox:latest}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://${POSTGRES_USER:-osuser}:${POSTGRES_PASSWORD:-ospass}@db:5432/${POSTGRES_DB:-os_learning}}
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-${COMPOSE_PROJECT_NAME}-os-sandbox:latest}
+      SANDBOX_TIMEOUT_SEC: ${SANDBOX_TIMEOUT_SEC:-5}
+      SANDBOX_MAX_CONCURRENCY: ${SANDBOX_MAX_CONCURRENCY:-4}
+      TEACHER_TOKEN: ${TEACHER_TOKEN:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_TIMEOUT_SEC: ${LLM_TIMEOUT_SEC:-8}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:${PLATFORM_PORT:-8000}:8000"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
 
 volumes:
   pg_data:

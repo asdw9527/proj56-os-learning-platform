@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict
 
 import httpx
@@ -10,19 +11,18 @@ from .grading import GradingCheck
 from .problems import OSProblem
 from .strace_parser import TraceSummary
 
-SYSTEM_PROMPT = """你是一名操作系统课程助教，负责根据学生的测试结果和 strace 系统调用观测摘要，提供启发式、分层级的诊断提示。
-严格遵守以下教学原则：
-1. 严禁直接给出完整的修复后代码或可直接复制的答案。
-2. 必须结合 strace 观测到的真实系统调用、错误码或信号给出分析，不要凭空编造。
-3. 严格返回 JSON 格式，包含以下 4 个字段：
-   - "level_1_symptom": 一句话指出程序在运行时的异常现象及对应的系统调用/信号证据。
-   - "level_2_concept": 解释该问题背后的操作系统核心机制（如进程回收、互斥锁顺序、虚拟内存越界、管道阻塞等）。
-   - "level_3_direction": 给出 2-3 条具体的排查步骤或修改方向（只讲思路，不写完整代码）。
-   - "encouragement": 一句简短的鼓励语。
+SYSTEM_PROMPT = """你是一名操作系统课程助教。测试事实和规则已由平台提供。
+保留规则中的事实边界。一次 futex 等待或超时只能当作线索，不得描述为已证实的死锁。
+返回一个 JSON 对象，包含 level_2_concept（一段讲清相关原理的中文）、
+level_3_direction（一段启发学生自己检查的中文）和 evidence_ids（以这两个层级为键的对象）。
+每层证据 ID 必须从该层的已知 ID 中选择。只有当层级无候选 ID 时才能返回空数组。
+可以引用系统调用名称。不要复述隐藏用例输出、给出实现代码、完整算法步骤或直接可提交的答案。
 """
+MODEL_LEVELS = ("level_2_concept", "level_3_direction")
+CODE_OUTPUT = re.compile(r"""[{};]|`|~~~|#\s*include|\b(?:int|void)\s+main\s*\(""")
 
 
-def _rule_based_fallback(
+def rule_based_feedback(
     problem: OSProblem,
     passed: bool,
     status: str,
@@ -53,6 +53,13 @@ def _rule_based_fallback(
             "level_1_symptom": f"轨迹显示已创建子进程 {', '.join(missing)}，但未观察到父进程成功回收。",
             "level_2_concept": "子进程结束后，父进程通常需要用等待类调用读取其退出状态并完成回收。",
             "level_3_direction": "查看创建事件和等待事件的返回 PID，检查父进程是否在退出前等到了这些子进程。",
+        }
+    if "process_output_order" in failed_checks:
+        return {
+            "source": "rule_fallback",
+            "level_1_symptom": "运行轨迹中的标准输出写入顺序或写入进程不符合题目要求。",
+            "level_2_concept": "父子进程都可以写入标准输出。标准 I/O 缓冲会影响数据实际写入的时刻。",
+            "level_3_direction": "按 PID 核对回收事件前后的写入，检查父子分支和缓冲区刷新的时机。",
         }
     if "file_opened" in failed_checks or "file_round_trip" in failed_checks or "file_closed" in failed_checks:
         return {
@@ -88,13 +95,19 @@ def _rule_based_fallback(
             "level_3_direction": "先查看编译器报错的第一行，核对头文件（如 <unistd.h>、<pthread.h>、<fcntl.h>）与变量类型。",
             "encouragement": "先修好编译错误，我们马上就能看到运行时的系统调用轨迹！",
         }
-    if "POSSIBLE_MUTEX_DEADLOCK" in tags:
+    if "FUTEX_WAIT_TIMEOUT" in tags or "POSSIBLE_MUTEX_DEADLOCK" in tags:
         return {
             "source": "rule_fallback",
             "level_1_symptom": "程序运行超时，且 strace 末尾捕获到线程长期阻塞在 futex 系统调用未返回。",
-            "level_2_concept": "futex 阻塞通常意味着多个线程在竞争同一组互斥锁时出现了循环等待（死锁）或忘记解锁。",
-            "level_3_direction": "检查所有 pthread_mutex_lock 的加锁顺序是否全局一致，确认每条分支路径在返回前都调用了 unlock。",
-            "encouragement": "通过 strace 已经精准定位到阻塞点，理清锁顺序很快就能解决！",
+            "level_2_concept": "futex 可用于互斥锁、条件变量或线程汇合。超时与未返回的调用提示存在阻塞，循环等待仍需锁持有关系来确认。",
+            "level_3_direction": "按线程核对持有和申请锁的顺序，并检查是否有线程等待其他线程结束。",
+        }
+    if "PROCESS_WAIT_TIMEOUT" in tags:
+        return {
+            "source": "rule_fallback",
+            "level_1_symptom": "运行超时，轨迹中有等待子进程结束的系统调用尚未完成。",
+            "level_2_concept": "阻塞式等待需要等到满足条件的子进程状态变化。",
+            "level_3_direction": "先确认父进程等待的 PID，再查看对应子进程是否仍在运行或等待 I/O。",
         }
     if "POSSIBLE_PIPE_OR_IO_BLOCKING" in tags:
         return {
@@ -130,32 +143,58 @@ def _rule_based_fallback(
     }
 
 
+def _validate_model_feedback(
+    parsed: object, candidates: dict[str, list[str]], expected_stdout: str
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("evidence_ids"), dict):
+        raise ValueError("Invalid feedback object")
+    hints, links = {}, {}
+    for level in MODEL_LEVELS:
+        value = parsed.get(level)
+        ids = parsed["evidence_ids"].get(level)
+        permitted = candidates.get(level, [])
+        if not isinstance(value, str) or not 8 <= len(value.strip()) <= 240 or CODE_OUTPUT.search(value):
+            raise ValueError("Invalid hint text")
+        if expected_stdout and any(line in value for line in expected_stdout.splitlines() if len(line) >= 8):
+            raise ValueError("Hint discloses expected output")
+        if (not isinstance(ids, list) or len(ids) > 3
+                or any(not isinstance(item, str) or item not in permitted for item in ids)
+                or bool(ids) != bool(permitted)):
+            raise ValueError("Invalid evidence references")
+        hints[level] = value.strip()
+        links[level] = list(dict.fromkeys(ids))
+    return hints, links
+
+
 async def generate_ai_feedback(
+    *,
     problem: OSProblem,
-    source_code: str,
-    passed: bool,
     status: str,
-    compile_output: str,
-    actual_stdout: str,
-    trace_summary: TraceSummary,
+    case_id: str,
+    case_title: str,
+    expected_stdout: str,
     grading_checks: list[GradingCheck],
+    fallback: dict,
+    evidence_events: list[dict],
 ) -> dict:
-    behavior_failed = any(check.id != "stdout" and check.outcome == "failed" for check in grading_checks)
-    if not settings.llm_api_key or status in {"SANDBOX_ERROR", "TRACE_ERROR"} or behavior_failed:
-        return _rule_based_fallback(problem, passed, status, trace_summary, grading_checks)
+    if not settings.llm_api_key or status in {"PASSED", "SANDBOX_ERROR", "TRACE_ERROR"}:
+        return fallback
 
     user_payload = {
         "problem_title": problem.title,
         "problem_category": problem.category,
-        "problem_description": problem.description,
-        "expected_stdout": problem.expected_stdout,
-        "actual_stdout": actual_stdout[:1000],
+        "case": {"id": case_id, "title": case_title},
         "status": status,
-        "passed": passed,
-        "compile_output": compile_output[:1000],
-        "strace_summary": trace_summary.to_dict(),
         "grading_checks": [asdict(check) for check in grading_checks],
-        "student_code": source_code[:3000],
+        "observed_symptom": fallback["level_1_symptom"],
+        "rule_concept": fallback["level_2_concept"],
+        "rule_direction": fallback["level_3_direction"],
+        "evidence_ids_by_level": fallback["evidence_ids"],
+        "observed_events": [
+            {key: event[key] for key in ("id", "timestamp", "pid", "syscall", "kind", "child_pid")
+             if key in event}
+            for event in evidence_events
+        ],
     }
 
     url = f"{settings.llm_base_url.rstrip('/')}/chat/completions"
@@ -171,17 +210,17 @@ async def generate_ai_feedback(
     }
 
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(settings.llm_timeout_sec), trust_env=False) as client:
             resp = await client.post(url, headers=headers, json=body)
             resp.raise_for_status()
             content = resp.json()["choices"][0]["message"]["content"]
             parsed = json.loads(content)
-        fields = ("level_1_symptom", "level_2_concept", "level_3_direction", "encouragement")
-        if not isinstance(parsed, dict) or any(
-            not isinstance(parsed.get(field), str) or not parsed[field].strip() for field in fields
-        ):
-            raise ValueError("Invalid feedback response")
-            parsed["source"] = f"llm:{settings.llm_model}"
-            return parsed
-    except Exception:
-        return _rule_based_fallback(problem, passed, status, trace_summary, grading_checks)
+        hints, links = _validate_model_feedback(parsed, fallback["evidence_ids"], expected_stdout)
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
+        return fallback
+    return {
+        "source": f"llm:{settings.llm_model}",
+        "level_1_symptom": fallback["level_1_symptom"],
+        **hints,
+        "evidence_ids": {**fallback["evidence_ids"], **links},
+    }

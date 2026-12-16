@@ -28,6 +28,7 @@ NON_TERMINAL_WAIT_OPTIONS = re.compile(r"\b(?:WUNTRACED|WSTOPPED|WCONTINUED)\b")
 PEEK_WAIT_OPTION = re.compile(r"\bWNOWAIT\b")
 WAITID_EXIT_CODE = re.compile(r"\bsi_code=CLD_(?:EXITED|KILLED|DUMPED)\b")
 WAITID_PID = re.compile(r"\bsi_pid=(\d+)\b")
+FUTEX_WAIT_RE = re.compile(r"^[^,]+,\s*FUTEX_(?:WAIT\w*|LOCK_PI\w*)\b")
 
 SPAWN_SYSCALLS = {"fork", "vfork", "clone", "clone3"}
 WAIT_SYSCALLS = {"wait4", "waitpid", "waitid"}
@@ -121,6 +122,7 @@ class _TraceLine:
         args: str = "",
         result: str = "",
         child_pid: str | None = None,
+        started_id: str | None = None,
     ) -> dict[str, str]:
         entry = {
             "id": f"trace-{self.number}",
@@ -134,6 +136,8 @@ class _TraceLine:
         }
         if child_pid is not None:
             entry["child_pid"] = child_pid
+        if started_id is not None:
+            entry["started_id"] = started_id
         return entry
 
 
@@ -144,13 +148,17 @@ class _PendingCall:
     args: str
 
 
-def _timeline_entry(event: dict[str, str]) -> dict[str, str]:
+def timeline_entry(event: dict[str, str]) -> dict[str, str]:
     # 评分使用完整字段，界面只展示摘要长度的参数和返回值。
     entry = dict(event)
     for key, limit in (("args", 256), ("result", 160)):
         if len(entry[key]) > limit:
             entry[key] = entry[key][:limit] + "…"
     return entry
+
+
+def is_futex_wait(syscall: str, args: str) -> bool:
+    return syscall in {"futex", "futex_time64"} and FUTEX_WAIT_RE.match(args) is not None
 
 
 def _is_loader_noise(name: str, args: str) -> bool:
@@ -206,6 +214,7 @@ def parse_strace_log(raw_log: str, timed_out: bool = False, exit_code: int = 0) 
         pid = (prefix.group("file_pid") or prefix.group("bracket_pid") or "main") if prefix else "main"
         body = prefix.group("body") if prefix else line
         trace_line = _TraceLine(number, prefix.group("timestamp") if prefix else "", pid)
+        started_id = None
 
         exited = EXITED_RE.match(body)
         if exited:
@@ -244,7 +253,7 @@ def parse_strace_log(raw_log: str, timed_out: bool = False, exit_code: int = 0) 
         if not prefix:
             continue
 
-        # 2. 未返回系统调用（定位死锁 / 管道阻塞的关键线索）
+        # 2. 未返回系统调用（为同步和 I/O 等待提供线索）
         pending = UNFINISHED_RE.match(body)
         if pending:
             if main_pid is None:
@@ -259,6 +268,7 @@ def parse_strace_log(raw_log: str, timed_out: bool = False, exit_code: int = 0) 
             if not original or original.name != resumed.group("name"):
                 continue
             del unfinished[pid]
+            started_id = f"trace-{original.line.number}"
             body = f"{original.name}({original.args}{resumed.group('tail')}"
 
         # 3. 常规系统调用
@@ -301,7 +311,7 @@ def parse_strace_log(raw_log: str, timed_out: bool = False, exit_code: int = 0) 
         if name in SPAWN_SYSCALLS and ret.isdecimal() and ret != "0":
             if not NON_CHILD_CLONE_FLAGS.search(args):
                 summary.events.append(trace_line.event(
-                    name, "spawn", f"创建子进程 {ret}", args, ret, child_pid=ret
+                    name, "spawn", f"创建子进程 {ret}", args, ret, child_pid=ret, started_id=started_id
                 ))
                 if pid == main_pid and pid != "main":
                     if len(children) < MAX_PROCESS_CHILDREN or ret in children:
@@ -327,7 +337,7 @@ def parse_strace_log(raw_log: str, timed_out: bool = False, exit_code: int = 0) 
             detail = IO_ACTIONS[name]
             if name in {"read", "readv"} and ret == "0":
                 detail = "读取到文件结束（EOF）"
-            summary.events.append(trace_line.event(name, kind, detail, args, ret))
+            summary.events.append(trace_line.event(name, kind, detail, args, ret, started_id=started_id))
         elif not err_m and name == "execve" and ret == "0":
             summary.events.append(trace_line.event(name, "exec", "加载程序", args, ret))
 
@@ -351,7 +361,7 @@ def parse_strace_log(raw_log: str, timed_out: bool = False, exit_code: int = 0) 
         half = MAX_TIMELINE_EVENTS // 2
         timeline = timeline[:half] + timeline[-half:]
         summary.timeline_truncated = True
-    summary.timeline = [_timeline_entry(event) for event in timeline]
+    summary.timeline = [timeline_entry(event) for event in timeline]
     summary.key_events_preview = list(preview)
     summary.process_lifecycle = {
         "tracked": main_pid not in (None, "main") and not lifecycle_truncated,
@@ -371,12 +381,12 @@ def parse_strace_log(raw_log: str, timed_out: bool = False, exit_code: int = 0) 
     if timed_out:
         tags.append("EXECUTION_TIMEOUT")
         unf_names = {call.name for call in blocked_calls.values()}
-        if "futex" in unf_names:
-            tags.append("POSSIBLE_MUTEX_DEADLOCK")
+        if any(is_futex_wait(call.name, call.args) for call in blocked_calls.values()):
+            tags.append("FUTEX_WAIT_TIMEOUT")
         if unf_names & {"read", "write"}:
             tags.append("POSSIBLE_PIPE_OR_IO_BLOCKING")
         if unf_names & WAIT_SYSCALLS:
-            tags.append("POSSIBLE_WAIT_DEADLOCK")
+            tags.append("PROCESS_WAIT_TIMEOUT")
 
     if failed_errnos & {"EACCES", "EPERM", "ENOENT"}:
         tags.append("FILE_ACCESS_OR_PATH_ERROR")

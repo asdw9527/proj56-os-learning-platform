@@ -49,6 +49,7 @@ h3 { font-size: 14px; font-weight: 750; }
 .panel-content { padding: 15px; }
 .brief ul { padding-inline-start: 18px; margin: 6px 0 18px; color: var(--muted); line-height: 1.62; }
 .brief li + li { margin-top: 4px; }
+#labAssessment { margin: 6px 0 18px; }
 details summary { cursor: pointer; font-weight: 650; }
 #prediction { border-top: 1px solid var(--border); padding-top: 12px; }
 #predictionText { margin-top: 9px; width: 100%; min-height: 86px; border: 1px solid var(--border); border-radius: 6px; padding: 8px; resize: vertical; }
@@ -131,10 +132,9 @@ details summary { cursor: pointer; font-weight: 650; }
 @media (max-width: 1060px) {
   .workbench { grid-template-columns: minmax(270px, 1.1fr) minmax(270px, 1fr); }
   .brief { grid-column: 1 / -1; }
-  .brief .panel-content { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px 14px; }
-  .brief .panel-content h3 { grid-row: 1; }
-  .brief .panel-content ul { grid-row: 2; margin: 1px 0 8px; }
-  #prediction { grid-column: 1 / -1; }
+  .brief .panel-content { columns: 2; column-gap: 28px; }
+  .brief h3 { break-after: avoid; }
+  .brief ul, #labAssessment, #prediction { break-inside: avoid; }
 }
 @media (max-width: 620px) {
   .masthead { flex-wrap: wrap; padding-block: 9px; }
@@ -142,7 +142,7 @@ details summary { cursor: pointer; font-weight: 650; }
   .lab-heading { align-items: stretch; flex-direction: column; }
   .lab-picker { flex-basis: auto; }
   .workbench { grid-template-columns: minmax(0, 1fr); }
-  .brief .panel-content { display: block; }
+  .brief .panel-content { columns: auto; }
   .brief .panel-content ul { margin: 5px 0 14px; }
   .editor { height: 380px; }
 }
