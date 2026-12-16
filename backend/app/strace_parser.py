@@ -294,7 +294,9 @@ def parse_strace_log(raw_log: str, timed_out: bool = False, exit_code: int = 0) 
         err_m = ERRNO_RE.match(ret)
         if err_m:
             errno_code, errmsg = err_m.group("errno", "errmsg")
-            failed_errnos.add(errno_code)
+            # futex 值在进入内核前改变时，等待会正常返回 EAGAIN。
+            if not (errno_code == "EAGAIN" and is_futex_wait(name, args)):
+                failed_errnos.add(errno_code)
             if len(summary.failed_syscalls) < 20:
                 summary.failed_syscalls.append({
                     "pid": pid,

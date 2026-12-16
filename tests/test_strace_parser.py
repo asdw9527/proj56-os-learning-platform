@@ -66,6 +66,13 @@ class TestStraceParser(unittest.TestCase):
         summary = parse_strace_log(log, timed_out=True, exit_code=124)
         self.assertEqual(summary.diagnostic_tags, ["EXECUTION_TIMEOUT"])
 
+    def test_futex_value_change_is_not_a_resource_limit(self):
+        log = """101 10:00:01.000100 futex(0x55a1, FUTEX_WAIT_PRIVATE, 2, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+102 10:00:02.000100 futex(0x55a2, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
+"""
+        summary = parse_strace_log(log, timed_out=True, exit_code=124)
+        self.assertEqual(summary.diagnostic_tags, ["EXECUTION_TIMEOUT", "FUTEX_WAIT_TIMEOUT"])
+
     def test_tracks_direct_clone_child_and_resumed_reaping(self):
         log = """100 10:00:01.000100 execve("/work/app", ["/work/app"], 0x7ff) = 0 <0.000025>
 100 10:00:01.000200 clone(child_stack=NULL, flags=CLONE_CHILD_CLEARTID|CLONE_CHILD_SETTID|SIGCHLD, child_tidptr=0x7ff) = 101 <0.000015>
