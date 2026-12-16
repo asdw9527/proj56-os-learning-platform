@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OS 实验工作台</title>
+  <link rel="stylesheet" href="/assets/workbench.css">
+  <script type="module" src="/assets/workbench.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="brand"><span class="brand-icon" aria-hidden="true">›_</span><span>OS <strong>实验工作台</strong></span></div>
+    <nav aria-label="工作区">
+      <button type="button" id="studentNav" aria-current="page">学生实验</button>
+      <button type="button" id="teacherNav">教师视图</button>
+    </nav>
+    <span class="environment"><i></i> Linux · C · strace</span>
+  </header>
+
+  <main>
+    <section id="studentView">
+      <header class="lab-heading">
+        <div>
+          <p id="labCategory" class="eyebrow">操作系统课程</p>
+          <h1 id="labTitle">加载实验…</h1>
+          <p id="labDescription"></p>
+        </div>
+        <div class="lab-picker">
+          <label for="problemSelect">选择实验</label>
+          <select id="problemSelect" disabled></select>
+        </div>
+      </header>
+
+      <div class="workbench">
+        <aside class="panel brief" aria-labelledby="briefTitle">
+          <div class="panel-head"><h2 id="briefTitle">实验说明</h2></div>
+          <div class="panel-content">
+            <h3>学习目标</h3><ul id="labObjectives"></ul>
+            <h3>验收条件</h3><ul id="labRequirements"></ul>
+            <h3>运行前想一想</h3><ul id="labCheckpoints"></ul>
+            <details id="prediction">
+              <summary>记下我的预测</summary>
+              <textarea id="predictionText" aria-label="我的实验预测" placeholder="运行后回来核对你的预测"></textarea>
+            </details>
+          </div>
+        </aside>
+
+        <section class="panel editor-panel" aria-labelledby="editorTitle">
+          <div class="panel-head"><h2 id="editorTitle">代码编辑器</h2><span class="file-label">main.c</span></div>
+          <div class="editor">
+            <div class="line-gutter" aria-hidden="true"><pre id="lineNumbers">1</pre></div>
+            <div class="code-layer">
+              <pre id="highlight" aria-hidden="true"></pre>
+              <textarea id="code" aria-label="实验 C 代码" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" maxlength="32000"></textarea>
+            </div>
+          </div>
+          <div class="editor-footer">
+            <div class="editor-meta"><span id="editorPosition">1 行</span><span id="draftState">草稿保存在本机</span></div>
+            <div class="editor-actions">
+              <button type="button" class="text-button" id="resetCode">恢复初始代码</button>
+              <button type="button" class="primary" id="runBtn" disabled><span aria-hidden="true">▶</span> 提交评测</button>
+            </div>
+          </div>
+          <div class="student-id-row"><label>提交者编号 <input id="studentId" maxlength="64" placeholder="演示用，可留空"></label></div>
+          <details id="demoPicker" hidden>
+            <summary>进程题演示样例</summary>
+            <p>分别加载并提交两个样例，对比同样的输出在真实轨迹中有什么差异。</p>
+            <div class="action-row"><button type="button" id="demoOk">加载正确回收样例</button><button type="button" id="demoFail">加载漏回收样例</button></div>
+          </details>
+        </section>
+
+        <section class="panel results-panel" aria-labelledby="resultsTitle">
+          <div class="panel-head"><h2 id="resultsTitle">评测与诊断</h2></div>
+          <div id="submissionNotice" role="status" class="submission-notice" hidden></div>
+          <div id="studentResult" class="result">
+            <div class="empty-result"><span aria-hidden="true">›_</span><h3>等待提交</h3><p>运行后可以逐项查看用例结果、系统调用轨迹和提示。</p></div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <section id="teacherView" hidden>
+      <header class="lab-heading"><div><p class="eyebrow">教学数据</p><h1>班级实验概览</h1><p>按实验和错误类型查看提交情况，回看学生收到的提示和运行证据。</p></div></header>
+      <section class="panel teacher-shell">
+        <form id="teacherLogin" class="action-row">
+          <label for="teacherToken">教师访问令牌</label>
+          <input id="teacherToken" type="password" required autocomplete="current-password">
+          <button class="primary" type="submit">进入教师视图</button>
+        </form>
+        <p id="teacherNotice" role="status"></p>
+        <div id="teacherContent" hidden>
+          <div class="teacher-section-head"><h2>各实验通过率</h2><button type="button" id="teacherLogout" class="text-button">锁定</button></div>
+          <div class="teacher-stats" id="teacherStats"></div>
+          <h2>提交记录</h2>
+          <form id="teacherFilters" class="action-row">
+            <label>实验 <select id="teacherProblem"></select></label>
+            <label>状态 <select id="teacherStatus"></select></label>
+            <label>错误类型 <select id="teacherIssue"></select></label>
+            <label>提交者编号 <input id="teacherStudent" maxlength="64"></label>
+            <button type="submit">筛选</button>
+          </form>
+          <div id="teacherSubmissions"></div>
+          <div class="action-row page-controls">
+            <button id="teacherPrev" type="button">上一页</button><span id="teacherPage" role="status"></span><button id="teacherNext" type="button">下一页</button>
+          </div>
+          <div id="teacherDetail" tabindex="-1"></div>
+        </div>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

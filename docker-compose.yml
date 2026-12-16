@@ -1,0 +1,47 @@
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: proj56-db
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-osuser}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ospass}
+      POSTGRES_DB: ${POSTGRES_DB:-os_learning}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U osuser -d os_learning"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  sandbox-builder:
+    build:
+      context: ./sandbox
+      dockerfile: Dockerfile
+    image: ${SANDBOX_IMAGE:-proj56-os-sandbox:latest}
+    command: ["true"]
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: proj56-backend
+    depends_on:
+      db:
+        condition: service_healthy
+      sandbox-builder:
+        condition: service_completed_successfully
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg2://osuser:ospass@db:5432/os_learning}
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-proj56-os-sandbox:latest}
+    ports:
+      - "8000:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+
+volumes:
+  pg_data:
