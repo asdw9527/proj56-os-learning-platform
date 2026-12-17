@@ -17,7 +17,7 @@ static void *worker(void *arg) {
     puts(pair->message);
     fflush(stdout);
 
-    /* Both threads hold their first lock before either tries the second. */
+    /* 两个线程都持有第一把锁后，再分别申请对方手里的锁。 */
     pthread_barrier_wait(&first_locks_held);
     pthread_mutex_lock(pair->second);
     pthread_mutex_unlock(pair->second);

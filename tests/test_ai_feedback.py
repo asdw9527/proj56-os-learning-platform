@@ -31,13 +31,13 @@ class AIFeedbackTests(unittest.IsolatedAsyncioTestCase):
         }
         self.valid = {
             "level_2_concept": "文件定位操作会修改描述符关联的读写位置。",
-            "level_3_direction": "先找到打开时获得的描述符，再核对之后的调用。",
+            "level_3_direction": "在 \x60lseek\x60 后查看返回值; 再核对之后的读取。",
             "evidence_ids": {level: self.links[level] for level in (
                 "level_2_concept", "level_3_direction"
             )},
         }
 
-    async def feedback(self, handler, *, key="test-key", status="FAILED"):
+    async def feedback(self, handler, *, key="test-key", status="FAILED", diagnostic=None):
         client = httpx.AsyncClient
         def create_client(**kwargs):
             return client(transport=httpx.MockTransport(handler), **kwargs)
@@ -55,6 +55,7 @@ class AIFeedbackTests(unittest.IsolatedAsyncioTestCase):
                 fallback=self.fallback,
                 evidence_events=[{"id": "e7", "pid": "42", "kind": "io", "syscall": "openat",
                                   "args": "submission data redacted"}],
+                diagnostic=diagnostic,
             )
 
     @staticmethod
@@ -72,27 +73,53 @@ class AIFeedbackTests(unittest.IsolatedAsyncioTestCase):
 
         feedback = await self.feedback(respond)
         self.assertTrue(feedback["source"].startswith("llm:"))
+        self.assertEqual(feedback["ai_status"], "accepted")
         self.assertEqual(feedback["level_1_symptom"], self.fallback["level_1_symptom"])
         self.assertEqual(feedback["evidence_ids"], self.links)
 
     async def test_rejects_unknown_event_and_answer_leak(self):
-        for payload in (
-            {**self.valid, "evidence_ids": {"level_2_concept": ["unknown"], "level_3_direction": ["e7"]}},
-            {**self.valid, "level_3_direction": "int main(void) { return 0; }"},
-            {**self.valid, "level_3_direction": "你应当返回 FILE=hidden expected line"},
-            {"choices": []},
+        for reason, payload in (
+            ("invalid_evidence", {**self.valid, "evidence_ids": {"level_2_concept": ["unknown"], "level_3_direction": ["e7"]}}),
+            ("invalid_text", {**self.valid, "level_3_direction": "int main(void) { return 0; }"}),
+            ("invalid_text", {**self.valid, "level_3_direction": "请直接复制 \x60\x60\x60c\x60\x60\x60 中的代码。"}),
+            ("answer_disclosure", {**self.valid, "level_3_direction": "你应当返回 FILE=hidden expected line"}),
+            ("invalid_response", {"choices": []}),
         ):
             with self.subTest(payload=payload):
                 feedback = await self.feedback(lambda request: self.reply(payload))
-                self.assertIs(feedback, self.fallback)
+                self.assertEqual(feedback["source"], "rule_fallback")
+                self.assertEqual(feedback["ai_fallback_reason"], reason)
 
     async def test_timeout_and_disabled_provider_use_deterministic_fallback(self):
         def timeout(request):
             raise httpx.ReadTimeout("fixture timeout", request=request)
 
-        self.assertIs(await self.feedback(timeout), self.fallback)
-        self.assertIs(await self.feedback(lambda request: self.fail("must not connect"), key=""), self.fallback)
-        self.assertIs(await self.feedback(lambda request: self.fail("must not connect"),
-                                          status="TRACE_ERROR"), self.fallback)
-        self.assertIs(await self.feedback(lambda request: self.fail("must not connect"),
-                                          status="PASSED"), self.fallback)
+        self.assertEqual((await self.feedback(timeout))["ai_fallback_reason"], "timeout")
+        for key, status, reason in (
+            ("", "FAILED", "missing_config"),
+            ("test-key", "TRACE_ERROR", "not_requested"),
+            ("test-key", "PASSED", "not_requested"),
+        ):
+            fallback = await self.feedback(lambda request: self.fail("must not connect"), key=key, status=status)
+            self.assertEqual(fallback["ai_fallback_reason"], reason)
+            self.assertEqual(fallback["level_3_direction"], self.fallback["level_3_direction"])
+
+    async def test_provider_gets_only_allowed_diagnostic_and_three_candidate_ids(self):
+        extra_links = ["e7", "e8", "e9", "e10"]
+        self.fallback["evidence_ids"] = {level: extra_links for level in self.links}
+
+        def respond(request):
+            payload = json.loads(json.loads(request.content)["messages"][-1]["content"])
+            self.assertEqual(payload["diagnostic"], {
+                "category": "compile", "tool": "gcc", "code": "COMPILE_MISSING_HEADER", "line": 6,
+            })
+            self.assertEqual(payload["evidence_ids_by_level"], {
+                level: ["e7", "e8", "e9"] for level in ("level_2_concept", "level_3_direction")
+            })
+            self.assertNotIn("unique-secret-marker", json.dumps(payload))
+            return self.reply(self.valid)
+
+        feedback = await self.feedback(respond, diagnostic={
+            "code": "COMPILE_MISSING_HEADER", "line": 6, "raw": "unique-secret-marker",
+        })
+        self.assertEqual(feedback["ai_status"], "accepted")

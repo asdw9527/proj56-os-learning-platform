@@ -64,6 +64,11 @@ LOCK_ORDER_CASES = (
     LabCase("single", "两个工作线程各执行一次", "1\n", "DONE=2"),
     LabCase("contention", "重复成对更新两个资源", "401\n", "DONE=802"),
 )
+SHARED_MEMORY_CASES = (
+    LabCase("sample", "共享正整数", "21\n", "SHARED=42"),
+    LabCase("zero", "共享零值", "0\n", "SHARED=0"),
+    LabCase("negative", "共享负整数", "-19\n", "SHARED=-38"),
+)
 
 
 PROCESS_REFERENCE_CODE = r'''#include <stdio.h>
@@ -133,7 +138,7 @@ int main(void) {
         expected_stdout=COUNT_CASES[0].expected_stdout,
         stdin_data=COUNT_CASES[0].stdin_data,
         cases=COUNT_CASES,
-        assessment_scope="自动检查不同输入下的计数，以及主线程成功创建两个工作线程的轨迹。互斥锁保护的范围和线程合并顺序由学习者结合源码自查。",
+        assessment_scope="检查各输入的计数与两个工作线程的创建轨迹。每线程更新一次的用例还会用 Helgrind 独立复核数据竞争。临界区范围与未执行路径需结合源码分析。",
         objectives=("识别共享写入形成的临界区", "区分互斥锁和等待线程退出的作用"),
         requirements=("两个线程各完成 n 次累加", "更新共享计数器时持有互斥锁", "等待两个线程都完成再输出"),
         checkpoints=("说明哪些读写需要放入临界区", "结合超时和阻塞轨迹排查忘记释放锁的情况"),
@@ -168,7 +173,7 @@ int main(void) {
         expected_stdout=MEMORY_CASES[0].expected_stdout,
         stdin_data=MEMORY_CASES[0].stdin_data,
         cases=MEMORY_CASES,
-        assessment_scope="自动检查普通、空数组、单元素及最大长度，并用编译器插桩检测运行中触发的非法访问和未定义行为。释放内存和置空指针仍需结合源码检查。",
+        assessment_scope="检查普通、空数组、单元素及最大长度。使用 ASan 和 UBSan 检测运行中触发的非法访问与未定义行为，并单独运行 LeakSanitizer 检查内存泄漏。指针是否置空仍需结合源码判断。",
         objectives=("理解动态内存的分配、访问和释放", "建立有效下标与循环边界之间的对应关系"),
         requirements=("对空数组返回 0", "检查分配结果后填入 1 至 n 并求和", "释放内存后将指针置空"),
         checkpoints=("在运行前写出首个和最后一个有效下标", "说明为什么一次合法的 malloc 未必对应新的 mmap"),
@@ -190,7 +195,7 @@ int main(void) {
         id="fs_fd_rw",
         title="实验4：文件描述符读写与权限控制",
         category="文件系统",
-        description="读入一行文本，去掉行末换行后写入 /work/demo.txt。将文件偏移重置到开头，从同一文件读到 EOF，最后输出 FILE=<读出的内容>。输入最多 120 个 ASCII 字符，可为空行。",
+        description="读入一行文本，去掉行末换行后写入 /work/demo.txt。使用 O_RDWR、O_CREAT 和 O_TRUNC 打开文件，将写完后的偏移重置到开头，从同一文件读到 EOF，最后输出 FILE=<读出的内容>。输入最多 120 个 ASCII 字符，可为空行。",
         expected_stdout=FILE_CASES[0].expected_stdout,
         stdin_data=FILE_CASES[0].stdin_data,
         cases=FILE_CASES,
@@ -224,7 +229,7 @@ int main(void) {
         cases=PIPE_CASES,
         requires_child_reaping=True,
         objectives=("理解 fork 后父子进程各自持有的管道读端和写端", "理解关闭所有写端后，读端如何得到 EOF"),
-        requirements=("父进程创建匿名管道并写入消息，然后关闭自己的两个端点", "子进程关闭继承的写端，读取直到返回 0，再关闭读端", "父进程等待并回收子进程"),
+        requirements=("父进程在 fork 前创建匿名管道，写入消息并关闭自己持有的两个端点", "子进程关闭持有的写端，在所有写端都关闭后读取到 EOF，再关闭读端", "父进程等待并回收子进程"),
         checkpoints=("列出 fork 之后父子进程分别持有的两个描述符", "解释为什么空行仍然需要执行关闭和读取 EOF"),
         starter_code=r'''#include <stdio.h>
 #include <string.h>
@@ -330,6 +335,39 @@ int main(void) {
         return 1;
     // TODO: 启动两个线程，并将 iterations 的地址传给它们。
     // TODO: 等待两个线程，核对两个资源后输出 DONE。
+    return 1;
+}
+''',
+    ),
+    "mmap_shared_memory": OSProblem(
+        id="mmap_shared_memory",
+        title="实验8：匿名共享映射与进程通信",
+        category="共享内存",
+        description=(
+            "读入整数 n（-1000 至 1000）。先用匿名 MAP_SHARED 和读写保护映射一段内存，"
+            "将 n 存入映射，再通过 fork 创建子进程。子进程读取并把映射中的值乘以 2。"
+            "父进程等待子进程成功结束，从映射读取结果，输出 SHARED=<结果> 并释放映射。"
+        ),
+        expected_stdout=SHARED_MEMORY_CASES[0].expected_stdout,
+        stdin_data=SHARED_MEMORY_CASES[0].stdin_data,
+        cases=SHARED_MEMORY_CASES,
+        requires_child_reaping=True,
+        assessment_scope="核对父进程建立共享映射、回收子进程、按映射地址和长度解除映射，以及回收后输出正确值。共享页中的普通内存读写需结合源码分析。",
+        objectives=("理解 fork 对 MAP_SHARED 映射的继承", "说明父进程为什么需要等待子进程后再读取"),
+        requirements=("用 mmap 建立可读写的匿名共享映射，并检查返回值", "由子进程修改共享值，父进程等待后读取", "用 munmap 释放映射"),
+        checkpoints=("对比 MAP_PRIVATE 与 MAP_SHARED 的写入可见性", "在轨迹中核对 mmap 和 munmap 的地址、长度以及 wait 返回值"),
+        starter_code=r'''#include <stdio.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+    int number;
+    if (scanf("%d", &number) != 1 || number < -1000 || number > 1000)
+        return 1;
+    // TODO: 建立可在父子进程间共享的映射，写入 number。
+    // TODO: 让子进程修改映射，父进程等待后读取并输出。
+    // TODO: 解除映射并检查错误。
     return 1;
 }
 ''',

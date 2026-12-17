@@ -178,5 +178,33 @@ class TestStraceParser(unittest.TestCase):
         self.assertTrue(summary.timeline[0]["args"].endswith("…"))
 
 
+    def test_gap_keeps_thread_creation_and_current_wait_but_does_not_pair_across_gap(self):
+        log = """100 10:00:01.000100 execve("/work/app", ["/work/app"], NULL) = 0
+100 10:00:01.000200 clone(child_stack=0xff, flags=CLONE_VM|CLONE_THREAD) = 101
+100 10:00:01.000300 clone(child_stack=0xfe, flags=CLONE_VM|CLONE_THREAD) = 102
+101 10:00:01.000400 read(3,  <unfinished ...>
+--- PROJ56 TRACE GAP ---
+101 10:00:03.000100 <... read resumed>"discarded", 9) = 9
+102 10:00:03.000200 futex(0x55a1, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>
+102 10:00:06.000300 <... futex resumed>) = ? ERESTARTSYS (To be restarted if SA_RESTART is set)
+"""
+        summary = parse_strace_log(log, timed_out=True, exit_code=124)
+        self.assertFalse(summary.process_lifecycle["tracked"])
+        self.assertTrue(summary.timeline_truncated)
+        self.assertEqual(summary.main_pid, "100")
+        self.assertEqual([event["result"] for event in summary.events if event["kind"] == "thread"], ["101", "102"])
+        self.assertFalse(any(event["syscall"] == "read" for event in summary.events))
+        self.assertIn("FUTEX_WAIT_TIMEOUT", summary.diagnostic_tags)
+
+    def test_futex_eagain_is_retained_without_resource_warning(self):
+        log = """100 10:00:01.000100 futex(0x55a1, FUTEX_WAIT_PRIVATE, 2, NULL) = -1 EAGAIN (Resource temporarily unavailable)
+"""
+        summary = parse_strace_log(log)
+        self.assertEqual(summary.failed_syscalls[0]["errno"], "EAGAIN")
+        self.assertNotIn("RESOURCE_LIMIT_EXCEEDED", summary.diagnostic_tags)
+        summary = parse_strace_log(log + "100 10:00:01.000200 fork() = -1 EAGAIN (Resource temporarily unavailable)")
+        self.assertIn("RESOURCE_LIMIT_EXCEEDED", summary.diagnostic_tags)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -41,7 +41,7 @@
             <h3>运行前想一想</h3><ul id="labCheckpoints"></ul>
             <details id="prediction">
               <summary>记下我的预测</summary>
-              <textarea id="predictionText" aria-label="我的实验预测" placeholder="运行后回来核对你的预测"></textarea>
+              <textarea id="predictionText" aria-label="我的实验预测" placeholder="运行后回来核对你的预测" maxlength="1600"></textarea>
             </details>
           </div>
         </aside>
@@ -52,7 +52,7 @@
             <div class="line-gutter" aria-hidden="true"><pre id="lineNumbers">1</pre></div>
             <div class="code-layer">
               <pre id="highlight" aria-hidden="true"></pre>
-              <textarea id="code" aria-label="实验 C 代码" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" maxlength="32000"></textarea>
+              <textarea id="code" aria-label="实验 C 代码" aria-describedby="editorKeys" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off" maxlength="32000"></textarea>
             </div>
           </div>
           <div class="editor-footer">
@@ -62,17 +62,21 @@
               <button type="button" class="primary" id="runBtn" disabled><span aria-hidden="true">▶</span> 提交评测</button>
             </div>
           </div>
+          <p id="editorKeys" class="editor-keys">Tab 缩进 · Shift+Tab 取消缩进 · Ctrl+Enter 提交 · Esc 后按 Tab 离开编辑器</p>
           <div class="student-id-row"><label>提交者编号 <input id="studentId" maxlength="64" placeholder="演示用，可留空"></label></div>
           <details id="demoPicker" hidden>
-            <summary>进程题演示样例</summary>
-            <p>分别加载并提交两个样例，对比同样的输出在真实轨迹中有什么差异。</p>
-            <div class="action-row"><button type="button" id="demoOk">加载正确回收样例</button><button type="button" id="demoFail">加载漏回收样例</button></div>
+            <summary id="demoTitle">实验演示样例</summary>
+            <p id="demoDescription"></p>
+            <div class="action-row" id="demoButtons"></div>
           </details>
         </section>
 
         <section class="panel results-panel" aria-labelledby="resultsTitle">
           <div class="panel-head"><h2 id="resultsTitle">评测与诊断</h2></div>
           <div id="submissionNotice" role="status" class="submission-notice" hidden></div>
+          <div id="studentHistory" class="student-history" hidden>
+            <label for="studentAttempt">本机提交记录</label><select id="studentAttempt"></select>
+          </div>
           <div id="studentResult" class="result">
             <div class="empty-result"><span aria-hidden="true">›_</span><h3>等待提交</h3><p>运行后可以逐项查看用例结果、系统调用轨迹和提示。</p></div>
           </div>

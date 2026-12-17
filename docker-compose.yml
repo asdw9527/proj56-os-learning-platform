@@ -34,6 +34,10 @@ services:
       SANDBOX_IMAGE: ${SANDBOX_IMAGE:-${COMPOSE_PROJECT_NAME}-os-sandbox:latest}
       SANDBOX_TIMEOUT_SEC: ${SANDBOX_TIMEOUT_SEC:-5}
       SANDBOX_MAX_CONCURRENCY: ${SANDBOX_MAX_CONCURRENCY:-4}
+      SANDBOX_SCOPE: ${COMPOSE_PROJECT_NAME}
+      SANDBOX_QUEUE_SIZE: ${SANDBOX_QUEUE_SIZE:-12}
+      SUBMISSIONS_PER_IP: ${SUBMISSIONS_PER_IP:-90}
+      SUBMISSIONS_PER_STUDENT: ${SUBMISSIONS_PER_STUDENT:-20}
       TEACHER_TOKEN: ${TEACHER_TOKEN:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
       LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
@@ -44,9 +48,10 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
     healthcheck:
-      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
-      interval: 2s
-      timeout: 3s
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/ready', timeout=5).close()"]
+      interval: 15s
+      timeout: 7s
+      start_period: 10s
       retries: 20
 
 volumes:

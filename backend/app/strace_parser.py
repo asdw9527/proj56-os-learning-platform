@@ -34,6 +34,7 @@ SPAWN_SYSCALLS = {"fork", "vfork", "clone", "clone3"}
 WAIT_SYSCALLS = {"wait4", "waitpid", "waitid"}
 MAX_PROCESS_CHILDREN = 128
 MAX_TIMELINE_EVENTS = 120
+TRACE_GAP = "--- PROJ56 TRACE GAP ---"
 
 IO_ACTIONS = {
     "open": "打开文件",
@@ -52,6 +53,10 @@ IO_ACTIONS = {
     "dup": "复制描述符",
     "dup2": "复制描述符",
     "dup3": "复制描述符",
+    "mmap": "建立内存映射",
+    "mmap2": "建立内存映射",
+    "munmap": "解除内存映射",
+    "msync": "同步文件映射",
 }
 
 # 动态链接器启动阶段的常见噪声路径
@@ -162,6 +167,9 @@ def is_futex_wait(syscall: str, args: str) -> bool:
 
 
 def _is_loader_noise(name: str, args: str) -> bool:
+    if name == "openat" and args.startswith('AT_FDCWD, "linux-vdso.so.1", O_RDONLY'):
+        # ASan's symbolizer probes the virtual DSO as if it were an on-disk library.
+        return True
     if name in {"openat", "access", "newfstatat", "stat", "readlink"}:
         return any(hint in args for hint in LOADER_NOISE_HINTS)
     return False
@@ -210,6 +218,13 @@ def parse_strace_log(raw_log: str, timed_out: bool = False, exit_code: int = 0) 
 
     for number, line in enumerate(lines, start=1):
         line = line.strip()
+        if line == TRACE_GAP:
+            # 缺口之前启动的调用无法与缺口之后的恢复记录可靠配对。
+            unfinished.clear()
+            interrupted.clear()
+            lifecycle_truncated = True
+            summary.timeline_truncated = True
+            continue
         prefix = LINE_RE.match(line)
         pid = (prefix.group("file_pid") or prefix.group("bracket_pid") or "main") if prefix else "main"
         body = prefix.group("body") if prefix else line
@@ -295,7 +310,7 @@ def parse_strace_log(raw_log: str, timed_out: bool = False, exit_code: int = 0) 
         if err_m:
             errno_code, errmsg = err_m.group("errno", "errmsg")
             # futex 值在进入内核前改变时，等待会正常返回 EAGAIN。
-            if not (errno_code == "EAGAIN" and is_futex_wait(name, args)):
+            if not (errno_code == "EAGAIN" and name in {"futex", "futex_time64", "futex_waitv"}):
                 failed_errnos.add(errno_code)
             if len(summary.failed_syscalls) < 20:
                 summary.failed_syscalls.append({
@@ -397,7 +412,7 @@ def parse_strace_log(raw_log: str, timed_out: bool = False, exit_code: int = 0) 
     if "EPIPE" in failed_errnos:
         tags.append("BROKEN_PIPE_WRITE")
 
-    if children and not all(children.values()):
+    if not lifecycle_truncated and children and not all(children.values()):
         tags.append("POSSIBLE_UNREAPED_CHILD_PROCESS")
 
     if exit_code != 0 and not tags:

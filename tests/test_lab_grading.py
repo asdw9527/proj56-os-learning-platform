@@ -82,10 +82,26 @@ class LabGradingTests(unittest.TestCase):
                 self.assertEqual(status, "PASSED")
                 self.assertEqual([check.id for check in checks], ["stdout"])
 
+    def test_threads_remain_gradable_with_an_omitted_trace_middle(self):
+        trace = parse_strace_log(THREADS + "--- PROJ56 TRACE GAP ---\n"
+                                 "102 10:00:02.000100 +++ exited with 0 +++\n")
+        problem = PROBLEMS["thread_mutex_sync"]
+        status, checks = grade_submission(problem, "OK", problem.expected_stdout, trace)
+        self.assertEqual(status, "PASSED")
+        self.assertTrue(trace.timeline_truncated)
+        self.assertEqual(checks[-1].evidence_ids, ("trace-2", "trace-3"))
+
     def test_timed_out_lock_order_run_never_passes(self):
         problem = PROBLEMS["thread_lock_order"]
         status, _ = grade_submission(problem, "TIMEOUT", problem.expected_stdout, parse_strace_log(THREADS))
         self.assertEqual(status, "TIMEOUT")
+
+    def test_missing_thread_in_trace_gap_is_inconclusive(self):
+        log = "\n".join(THREADS.splitlines()[:2]) + "\n--- PROJ56 TRACE GAP ---\n"
+        problem = PROBLEMS["thread_mutex_sync"]
+        status, checks = grade_submission(problem, "OK", problem.expected_stdout, parse_strace_log(log))
+        self.assertEqual(status, "TRACE_ERROR")
+        self.assertEqual(checks[-1].outcome, "unavailable")
 
 
 if __name__ == "__main__":

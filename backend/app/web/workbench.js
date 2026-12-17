@@ -1,5 +1,7 @@
 import { initTeacher } from "./teacher.js";
 import { processDemos } from "./demos.js";
+import { listAttempts, saveAttempt, submissionEvents } from "./submissions.js";
+import { diagnosticLabel, feedbackSource } from "./diagnostics.js";
 
 const byId = id => document.getElementById(id);
 const statusLabels = {
@@ -13,6 +15,11 @@ const eventLabels = {
   exec: "加载程序", thread: "创建线程", io: "I/O", error: "调用失败",
   blocked: "等待", signal: "信号"
 };
+const importantIo = new Set([
+  "open", "openat", "openat2", "pipe", "pipe2", "lseek", "read", "readv",
+  "pread64", "write", "writev", "pwrite64", "close", "dup", "dup2", "dup3",
+  "mmap", "mmap2", "munmap", "msync",
+]);
 
 function el(tag, value, className) {
   const node = document.createElement(tag);
@@ -39,10 +46,13 @@ function appendOutput(parent, title, content) {
 
 function timelineView(trace, focusEvent) {
   const view = el("div");
+  const lanes = el("div");
   const events = trace.timeline || [];
+  const truncated = trace.timeline_truncated || trace.truncated;
   if (!events.length) {
     const legacy = trace.key_events_preview || [];
     view.append(legacy.length ? el("pre", legacy.join("\n")) : el("p", "没有可用的关键事件。", "muted"));
+    if (truncated) view.append(el("p", "轨迹达到长度上限，当前展示已保留的事件。", "muted trace-notice"));
     return view;
   }
 
@@ -79,7 +89,7 @@ function timelineView(trace, focusEvent) {
       grid.append(control);
     });
     scroll.append(grid);
-    view.replaceChildren(scroll, readout);
+    lanes.replaceChildren(scroll, readout);
     const focused = controls.find(c => c.dataset.eventId === focusEvent);
     if (focused) {
       focused.click();
@@ -91,7 +101,8 @@ function timelineView(trace, focusEvent) {
   };
 
   const focusKinds = new Set(["spawn", "write", "exit", "reap", "thread", "signal", "error", "blocked"]);
-  const highlights = events.filter(event => focusKinds.has(event.kind));
+  const highlights = events.filter(event => focusKinds.has(event.kind) ||
+    (event.kind === "io" && importantIo.has(event.syscall)));
   createLanes(focusEvent || !highlights.length ? events : highlights);
   if (highlights.length && highlights.length !== events.length) {
     let showAll = Boolean(focusEvent);
@@ -99,12 +110,12 @@ function timelineView(trace, focusEvent) {
       showAll = !showAll;
       createLanes(showAll ? events : highlights);
       toggle.textContent = showAll ? "只看关键事件" : "查看全部已采集事件";
-      view.prepend(toggle);
     }, "text-button");
-    view.prepend(toggle);
+    view.append(toggle);
   }
-  if (trace.timeline_truncated || trace.truncated) {
-    view.append(el("p", "轨迹达到长度上限，当前展示已保留的事件。", "muted"));
+  view.append(lanes);
+  if (truncated) {
+    view.append(el("p", "轨迹达到长度上限，当前展示已保留的事件。", "muted trace-notice"));
   }
   return view;
 }
@@ -125,16 +136,23 @@ function evidenceLinks(trace, ids, onSelect) {
   return links.childElementCount ? links : null;
 }
 
-function renderResult(data, container) {
+function casesFor(data) {
   const overall = data.trace_summary || {};
-  const cases = overall.case_results?.length ? overall.case_results : [{
-    ...data, id: "basic", title: "基础用例", trace_summary: overall
+  return overall.case_results?.length ? overall.case_results : [{
+    ...data, id: "basic", title: "基础用例", trace_summary: overall,
   }];
+}
+
+function renderResult(data, container, { prediction, previous, feedbackPending = false } = {}) {
+  const overall = data.trace_summary || {};
+  const cases = casesFor(data);
   const header = el("div", undefined, "result-header");
   const grade = el("h3", statusLabels[data.status] || data.status,
     data.passed ? "status-passed" : "status-failed");
   header.append(grade, el("small", "提交 #" + data.submission_id + " · " +
     cases.filter(item => item.status === "PASSED").length + "/" + (overall.case_total || cases.length) + " 用例通过"));
+  const predictionCard = prediction?.trim() ? el("details", undefined, "attempt-notes") : null;
+  if (predictionCard) predictionCard.append(el("summary", "本次运行前的预测"), el("p", prediction));
   const picker = el("label", "测试用例", "case-picker");
   const select = el("select");
   select.setAttribute("aria-label", "测试用例");
@@ -150,8 +168,10 @@ function renderResult(data, container) {
   const content = el("section", undefined, "result-section");
   content.setAttribute("role", "tabpanel");
   const labels = ["测试结果", "运行轨迹", "排查提示"];
+  if (previous) labels.push("与上次对照");
   let active = 0;
   let evidenceId;
+  let previousEvidence = null;
   const tabs = labels.map((label, index) => {
     const item = button(label, () => changeTab(index));
     item.setAttribute("role", "tab");
@@ -175,12 +195,54 @@ function renderResult(data, container) {
       content.append(timelineView(trace, evidenceId));
       return;
     }
+    if (active === 3 && previous) {
+      const old = casesFor(previous).find(candidate => candidate.id === item.id);
+      content.append(el("p",
+        "提交 #" + previous.submission_id + " → #" + data.submission_id,
+        "muted"));
+      if (!old) {
+        content.append(el("p", "上次提交没有此用例记录。", "muted"));
+        return;
+      }
+      const oldTrace = old.trace_summary || {};
+      const oldChecks = new Map((oldTrace.grading_checks || []).map(check => [check.id, check]));
+      const newChecks = new Map(checks.map(check => [check.id, check]));
+      const compare = el("ul", undefined, "attempt-compare");
+      for (const id of new Set([...oldChecks.keys(), ...newChecks.keys()])) {
+        const before = oldChecks.get(id);
+        const after = newChecks.get(id);
+        const row = el("li");
+        const status = check => outcomes[check?.outcome] || "无记录";
+        const changed = before?.outcome !== after?.outcome;
+        if (changed) row.dataset.changed = "true";
+        row.append(el("strong", after?.label || before.label));
+        row.append(el("span", status(before) + " → " + status(after)));
+        const oldLinks = evidenceLinks(oldTrace, before?.evidence_ids, target => {
+          previousEvidence = target;
+          paint();
+        });
+        const newLinks = evidenceLinks(trace, after?.evidence_ids, target => changeTab(1, target));
+        if (oldLinks) {
+          oldLinks.prepend("上次 · ");
+          row.append(oldLinks);
+        }
+        if (newLinks) {
+          newLinks.prepend("本次 · ");
+          row.append(newLinks);
+        }
+        compare.append(row);
+      }
+      content.append(compare);
+      if (previousEvidence) content.append(el("h3", "上次运行轨迹"), timelineView(oldTrace, previousEvidence));
+      return;
+    }
     if (active === 2) {
       const primaryCase = cases.find(current => current.id === overall.primary_case) || cases[0];
       const primaryTrace = primaryCase.trace_summary || {};
       const firstFailed = (primaryTrace.grading_checks || []).find(check => check.outcome === "failed");
       const hints = data.ai_feedback || {};
       const accordion = el("div", undefined, "hints");
+      if (feedbackPending) content.append(el("p", "AI 正在补充提示。当前可查看本地规则提示。", "muted"));
       [["现象", "level_1_symptom"], ["原理", "level_2_concept"], ["排查方向", "level_3_direction"]].forEach(([label, key], index) => {
         if (!hints[key]) return;
         const section = el("details");
@@ -198,14 +260,18 @@ function renderResult(data, container) {
         accordion.append(section);
       });
       if (accordion.childElementCount) {
-        const source = hints.source || "";
-        let sourceLabel = "";
-        if (source === "rule_fallback") sourceLabel = "本地规则";
-        else if (source.startsWith("llm:")) sourceLabel = "AI 模型 " + source.slice(4);
+        const sourceLabel = feedbackSource(hints);
         const caseLabel = "提示基于「" + primaryCase.title + "」";
         content.append(el("p", sourceLabel ? caseLabel + " · " + sourceLabel : caseLabel, "muted"), accordion);
       } else content.append(el("p", "这次提交没有保存提示。", "muted"));
       return;
+    }
+    if (trace.diagnostic?.code) {
+      const { code, tool, line, column } = trace.diagnostic;
+      const location = Number.isInteger(line) ? "main.c 第 " + line + " 行" +
+        (Number.isInteger(column) ? "第 " + column + " 列" : "") : "";
+      const details = [tool, diagnosticLabel(code), location].filter(Boolean).join(" · ");
+      content.append(el("p", details, "attempt-diagnostic"));
     }
     if (!checks.length) content.append(el("p", "本次运行没有进入判分。", "muted"));
     const list = el("ul", undefined, "checks");
@@ -224,9 +290,24 @@ function renderResult(data, container) {
     appendOutput(content, "编译信息", item.compile_output);
   }
 
-  select.addEventListener("change", () => changeTab(active));
-  container.replaceChildren(header, picker, tabBar, content);
+  select.addEventListener("change", () => {
+    previousEvidence = null;
+    changeTab(active);
+  });
+  container.replaceChildren(header, ...(predictionCard ? [predictionCard] : []), picker, tabBar, content);
   paint();
+  return {
+    setFeedback(feedback, pending = false) {
+      const expanded = active === 2 ? [...content.querySelectorAll(".hints details")].map(item => item.open) : [];
+      data.ai_feedback = feedback;
+      feedbackPending = pending;
+      if (active !== 2) return;
+      paint();
+      [...content.querySelectorAll(".hints details")].forEach((item, index) => {
+        if (index < expanded.length) item.open = expanded[index];
+      });
+    },
+  };
 }
 
 const codeField = byId("code");
@@ -235,6 +316,9 @@ let currentProblem;
 let problems = [];
 let running = false;
 let highlightedCode;
+let tabMovesFocus = false;
+let displayedAttempt;
+let resultController;
 const tokenPattern = /(\/\*[\s\S]*?(?:\*\/|$)|\/\/[^\n]*)|("(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?)|(^[ \t]*#[^\n]*)|\b(\d+(?:\.\d+)?)\b|\b(auto|break|case|char|const|continue|default|do|double|else|enum|extern|float|for|goto|if|int|long|register|return|short|signed|sizeof|static|struct|switch|typedef|union|unsigned|void|volatile|while|NULL)\b/gm;
 const tokenClasses = ["comment", "string", "directive", "number", "keyword"];
 
@@ -291,6 +375,55 @@ function resetResult() {
   empty.append(symbol, el("h3", "等待提交"), el("p", "运行后可以逐项查看用例结果、系统调用轨迹和提示。"));
   byId("studentResult").replaceChildren(empty);
   byId("submissionNotice").hidden = true;
+  displayedAttempt = undefined;
+  resultController = undefined;
+}
+
+const studentId = () => byId("studentId").value.trim() || "anonymous";
+
+function refreshHistory(selected) {
+  const entries = listAttempts(currentProblem.id, studentId());
+  const select = byId("studentAttempt");
+  select.replaceChildren(...entries.map(item => {
+    const time = new Date(item.createdAt).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+    const option = el("option", "#" + item.data.submission_id + " · " +
+      (statusLabels[item.data.status] || item.data.status) + " · " + time);
+    option.value = String(item.data.submission_id);
+    return option;
+  }));
+  byId("studentHistory").hidden = !entries.length;
+  if (selected !== undefined) select.value = String(selected);
+  return entries;
+}
+
+function showAttempt(item, previous, feedbackPending = false) {
+  displayedAttempt = item.data.submission_id;
+  resultController = renderResult(item.data, byId("studentResult"), {
+    prediction: item.prediction, previous: previous?.data, feedbackPending,
+  });
+}
+
+function restoreRecentAttempt() {
+  const [recent, previous] = refreshHistory();
+  if (recent) showAttempt(recent, previous);
+}
+
+function loadExamples(problem) {
+  const process = problem.id === "proc_fork_wait";
+  const examples = process ? [
+    { title: "正确回收样例", source_code: processDemos.reaped },
+    { title: "漏回收样例", source_code: processDemos.unreaped },
+  ] : problem.demo_examples || [];
+  byId("demoPicker").hidden = !examples.length;
+  byId("demoPicker").open = false;
+  byId("demoTitle").textContent = process ? "进程题演示样例" : "实验演示样例";
+  byId("demoDescription").textContent = process
+    ? "比较相同输出在真实轨迹里的差异。"
+    : "加载示例并提交，观察运行结果与排查提示。";
+  byId("demoButtons").replaceChildren(...examples.map(example => button(
+    "加载" + example.title,
+    () => loadCode(example.source_code, "已载入「" + example.title + "」，可以提交评测。"),
+  )));
 }
 
 function selectProblem() {
@@ -306,9 +439,9 @@ function selectProblem() {
   byId("predictionText").value = localDraft("prediction", "");
   codeField.value = localDraft("code", currentProblem.starter_code);
   codeField.scrollTop = codeField.scrollLeft = 0;
-  byId("demoPicker").hidden = currentProblem.id !== "proc_fork_wait";
-  byId("demoPicker").open = false;
+  loadExamples(currentProblem);
   resetResult();
+  restoreRecentAttempt();
   refreshEditor();
 }
 
@@ -316,7 +449,6 @@ function loadCode(source, announce) {
   codeField.value = source;
   codeField.scrollTop = codeField.scrollLeft = 0;
   saveDraft("code", source);
-  resetResult();
   refreshEditor();
   if (announce) {
     byId("submissionNotice").textContent = announce;
@@ -324,16 +456,77 @@ function loadCode(source, announce) {
   }
 }
 
+function applyEditorEdit(replacement, start, end, selectionStart, selectionEnd = selectionStart) {
+  if (codeField.value.length - (end - start) + replacement.length > codeField.maxLength) return;
+  codeField.setRangeText(replacement, start, end, "end");
+  codeField.setSelectionRange(selectionStart, selectionEnd);
+  codeField.dispatchEvent(new Event("input", { bubbles: true }));
+}
+
+function indentSelection(outdent) {
+  const source = codeField.value;
+  const { selectionStart: start, selectionEnd: end } = codeField;
+  const firstLine = start ? source.lastIndexOf("\n", start - 1) + 1 : 0;
+  if (!outdent && start === end) {
+    applyEditorEdit("    ", start, end, start + 4);
+    return;
+  }
+  const nextLine = source.indexOf("\n", start !== end && source[end - 1] === "\n" ? end - 1 : end);
+  const lastLine = nextLine < 0 ? source.length : nextLine;
+  const selected = source.slice(firstLine, lastLine);
+  const adjusted = selected.split("\n").map(line => outdent ? line.replace(/^(?: {1,4}|\t)/, "") : "    " + line);
+  const replacement = adjusted.join("\n");
+  if (start === end) {
+    applyEditorEdit(replacement, firstLine, lastLine, Math.max(firstLine, start + replacement.length - selected.length));
+    return;
+  }
+  const tail = end > lastLine ? 1 : 0;
+  applyEditorEdit(replacement, firstLine, lastLine, firstLine, firstLine + replacement.length + tail);
+}
+
 codeField.addEventListener("input", () => {
   refreshEditor();
   saveDraft("code", codeField.value);
 });
 codeField.addEventListener("scroll", syncEditorScroll);
+codeField.addEventListener("keydown", event => {
+  if (event.isComposing) return;
+  if (event.key === "Escape") {
+    tabMovesFocus = true;
+    return;
+  }
+  if (event.key === "Tab" && tabMovesFocus) {
+    tabMovesFocus = false;
+    return;
+  }
+  tabMovesFocus = false;
+  if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
+    event.preventDefault();
+    indentSelection(event.shiftKey);
+  } else if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault();
+    byId("runBtn").click();
+  } else if (event.key === "Enter" && !event.altKey) {
+    event.preventDefault();
+    const { selectionStart: start, selectionEnd: end, value } = codeField;
+    const before = value.slice(start ? value.lastIndexOf("\n", start - 1) + 1 : 0, start);
+    const indent = before.match(/^[ \t]*/)[0] + (before.trimEnd().endsWith("{") ? "    " : "");
+    applyEditorEdit("\n" + indent, start, end, start + indent.length + 1);
+  }
+});
 byId("predictionText").addEventListener("input", event => saveDraft("prediction", event.target.value));
 problemSelect.addEventListener("change", selectProblem);
 byId("resetCode").addEventListener("click", () => loadCode(currentProblem.starter_code, "已恢复本题的初始代码。"));
-byId("demoOk").addEventListener("click", () => loadCode(processDemos.reaped, "已载入正确回收样例，可以提交评测。"));
-byId("demoFail").addEventListener("click", () => loadCode(processDemos.unreaped, "已载入漏回收样例，先预测它会在哪项检查失败。"));
+byId("studentId").addEventListener("change", () => {
+  if (!currentProblem) return;
+  resetResult();
+  restoreRecentAttempt();
+});
+byId("studentAttempt").addEventListener("change", event => {
+  const entries = listAttempts(currentProblem.id, studentId());
+  const index = entries.findIndex(item => String(item.data.submission_id) === event.target.value);
+  if (index >= 0) showAttempt(entries[index], entries[index + 1]);
+});
 
 byId("runBtn").addEventListener("click", async () => {
   if (running || !currentProblem) return;
@@ -345,24 +538,57 @@ byId("runBtn").addEventListener("click", async () => {
     return;
   }
   running = true;
-  const controls = [byId("runBtn"), problemSelect, byId("resetCode"), byId("demoOk"), byId("demoFail")];
+  const controls = [byId("runBtn"), problemSelect, byId("resetCode"), byId("studentId"), byId("studentAttempt"),
+    ...byId("demoButtons").querySelectorAll("button")];
   controls.forEach(control => control.disabled = true);
-  notice.textContent = "正在编译、运行用例并采集轨迹…";
+  notice.textContent = "正在连接评测服务…";
   byId("studentResult").setAttribute("aria-busy", "true");
+  const owner = studentId();
+  const prediction = byId("predictionText").value;
+  const problemId = currentProblem.id;
+  const previous = listAttempts(problemId, owner)[0];
+  let latest;
+  let feedbackPending = false;
   try {
-    const response = await fetch("/api/submissions", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        problem_id: currentProblem.id,
-        source_code: codeField.value,
-        student_id: byId("studentId").value.trim() || "anonymous"
-      })
-    });
-    if (!response.ok) throw new Error(response.status === 422 ? "请输入有效的实验代码。" : "评测服务请求失败，请重试。");
-    renderResult(await response.json(), byId("studentResult"));
+    for await (const event of submissionEvents({
+      problem_id: problemId,
+      source_code: codeField.value,
+      student_id: owner,
+    })) {
+      if (event.type === "progress") {
+        const total = event.case_total ? "（用例 " + (event.case_index || 1) + "/" + event.case_total + "）" : "";
+        notice.textContent = ({
+          queued: "等待空闲的评测容器…", compiling: "正在编译程序…", running: "正在运行并采集轨迹…",
+        }[event.stage] || "正在评测…") + total;
+      } else if (event.type === "result") {
+        feedbackPending = Boolean(event.feedback_pending);
+        latest = { data: event.data, prediction, createdAt: new Date().toISOString() };
+        saveAttempt(latest.data, owner, prediction, latest.createdAt);
+        refreshHistory(latest.data.submission_id);
+        showAttempt(latest, previous, feedbackPending);
+        byId("studentResult").removeAttribute("aria-busy");
+        notice.hidden = !feedbackPending;
+        if (feedbackPending) notice.textContent = "判分已完成，AI 正在补充提示。";
+      } else if (event.type === "feedback" && latest) {
+        feedbackPending = false;
+        latest.data.ai_feedback = event.ai_feedback;
+        saveAttempt(latest.data, owner, prediction, latest.createdAt);
+        if (displayedAttempt === latest.data.submission_id) resultController.setFeedback(event.ai_feedback);
+      } else if (event.type === "error") {
+        throw new Error(typeof event.detail === "string" ? event.detail : "评测服务请求失败。");
+      }
+    }
+    if (!latest || feedbackPending) throw new Error("评测连接提前中断。");
     notice.hidden = true;
   } catch (error) {
-    notice.textContent = error.message || "评测服务请求失败，请重试。";
+    if (latest) {
+      resultController?.setFeedback(latest.data.ai_feedback);
+      notice.hidden = false;
+      notice.textContent = "判分已保存，AI 提示未送达。本次可继续查看本地规则提示。";
+    } else {
+      notice.hidden = false;
+      notice.textContent = error.message || "评测连接中断，请重试。";
+    }
   } finally {
     byId("studentResult").removeAttribute("aria-busy");
     controls.forEach(control => control.disabled = false);

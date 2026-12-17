@@ -1,3 +1,5 @@
+import { diagnosticLabel, feedbackSource } from './diagnostics.js';
+
 const statusLabels = {
   PASSED: '通过',
   FAILED: '未通过',
@@ -26,7 +28,20 @@ const issueLabels = {
   OUTPUT_MISMATCH: '输出不符',
   PIPE_BEHAVIOR_MISMATCH: '管道行为不符',
   FILE_BEHAVIOR_MISMATCH: '文件行为不符',
+  CHILD_CREATED_FAILED: '创建子进程未通过',
+  CHILDREN_REAPED_FAILED: '子进程回收未通过',
+  PROCESS_OUTPUT_ORDER_FAILED: '父子进程输出顺序未通过',
+  STDOUT_FAILED: '标准输出未通过',
+  WORKER_THREADS_STARTED_FAILED: '工作线程创建未通过',
+  PIPE_CREATED_FAILED: '管道创建未通过',
+  PIPE_REACHED_EOF_FAILED: '管道未读到 EOF',
+  PIPE_ENDS_CLOSED_FAILED: '管道端点未关闭',
+  FILE_OPENED_FAILED: '文件打开未通过',
+  FILE_ROUND_TRIP_FAILED: '文件读写未通过',
+  FILE_CLOSED_FAILED: '文件关闭未通过',
 };
+
+const issueName = id => issueLabels[id] || diagnosticLabel(id);
 
 const pageSize = 12;
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -79,7 +94,7 @@ function renderStats(container, stats, selectIssue) {
     for (const issue of stats.issues.slice(0, 6)) {
       const button = node(
         'button',
-        (issueLabels[issue.id] || issue.id) + ' · ' + issue.count,
+        issueName(issue.id) + ' · ' + issue.count,
         'teacher-issue-filter',
       );
       button.type = 'button';
@@ -118,7 +133,7 @@ function renderRecords(container, items, showDetail) {
     status.dataset.status = item.status;
     status.textContent = statusLabels[item.status] || item.status;
     row.insertCell().textContent = localDate(item.created_at);
-    row.insertCell().textContent = item.diagnostic_tags.map(id => issueLabels[id] || id).join('、') || '—';
+    row.insertCell().textContent = item.diagnostic_tags.map(issueName).join('、') || '—';
   }
   container.replaceChildren(table);
 }
@@ -185,8 +200,18 @@ export function initTeacher({ problems, renderResult }) {
         data.student_id || '匿名',
         localDate(data.created_at),
       ].join(' · '), 'teacher-detail-meta');
-      const result = node('div', '', 'teacher-detail-result');
+      const result = node('div', '', 'teacher-detail-result result');
       detail.replaceChildren(meta, result);
+      const source = feedbackSource(data.ai_feedback || {});
+      if (source) result.before(node('p', '提示来源 · ' + source, 'muted teacher-feedback-source'));
+      if (typeof data.source_code === 'string') {
+        const sourceView = node('details', '', 'teacher-source');
+        sourceView.append(node('summary', '查看提交源码 · main.c'));
+        const pre = node('pre');
+        pre.append(node('code', data.source_code));
+        sourceView.append(pre);
+        result.before(sourceView);
+      }
       renderResult(data, result);
     } catch (error) {
       if (request === detailRequest) detail.replaceChildren(node('p', error.message, 'teacher-empty'));
@@ -234,7 +259,7 @@ export function initTeacher({ problems, renderResult }) {
     try {
       const stats = await fetchTeacher('/stats');
       const labs = stats.labs.map(lab => [lab.problem_id, lab.title]);
-      const issues = stats.issues.map(issue => [issue.id, issueLabels[issue.id] || issue.id]);
+      const issues = stats.issues.map(issue => [issue.id, issueName(issue.id)]);
       setOptions(problemSelect, '全部实验', labs);
       setOptions(issueSelect, '全部诊断', issues);
       renderStats(statsContainer, stats, id => {
