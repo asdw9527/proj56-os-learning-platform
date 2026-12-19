@@ -78,9 +78,19 @@ class LabGradingTests(unittest.TestCase):
             with self.subTest(case=case.id):
                 count = int(case.stdin_data)
                 self.assertEqual(case.expected_stdout, f"SUM={sum(range(1, count + 1))}")
-                status, checks = grade_submission(problem, "OK", case.expected_stdout, TraceSummary(), case)
+                status, checks = grade_submission(problem, "OK", case.expected_stdout, TraceSummary(), case,
+                                                  heap_api_evidence=True)
                 self.assertEqual(status, "PASSED")
-                self.assertEqual([check.id for check in checks], ["stdout"])
+                self.assertEqual([check.id for check in checks], ["stdout", "heap_api"])
+
+    def test_memory_requires_heap_api_evidence_even_with_correct_sum(self):
+        problem = PROBLEMS["mem_safe_alloc"]
+        for evidence, expected, outcome in ((False, "FAILED", "failed"), (None, "TRACE_ERROR", "unavailable")):
+            with self.subTest(evidence=evidence):
+                status, checks = grade_submission(problem, "OK", problem.expected_stdout, TraceSummary(),
+                                                  heap_api_evidence=evidence)
+                self.assertEqual(status, expected)
+                self.assertEqual(checks[-1].outcome, outcome)
 
     def test_threads_remain_gradable_with_an_omitted_trace_middle(self):
         trace = parse_strace_log(THREADS + "--- PROJ56 TRACE GAP ---\n"

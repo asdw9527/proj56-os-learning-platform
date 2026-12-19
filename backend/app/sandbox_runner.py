@@ -4,8 +4,10 @@ from base64 import b64encode
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 import logging
+import re
 import socket
 from dataclasses import dataclass
+from uuid import uuid4
 
 import docker
 from docker.errors import DockerException, NotFound
@@ -31,6 +33,7 @@ class SandboxResult:
     raw_strace: str = ""
     trace_truncated: bool = False
     race_check: str = ""
+    heap_api_evidence: bool | None = None
 
 
 @dataclass
@@ -112,8 +115,26 @@ def _compile(container, source: str, memory: bool) -> SandboxResult:
     log = (output.stdout + output.stderr)[:4_000]
     if output.exit_code in (124, 137):
         log += "\n编译超过时间限制。"
-    return SandboxResult("COMPILE_ERROR" if output.exit_code else "OK",
-                         compile_output=log, exit_code=output.exit_code)
+    result = SandboxResult("COMPILE_ERROR" if output.exit_code else "OK",
+                           compile_output=log, exit_code=output.exit_code)
+    if memory and result.status == "OK":
+        imports = _exec_bounded(container, ["nm", "-u", "/work/app"], 120_000, 1_000)
+        if imports.exit_code == 0 and not imports.stdout_truncated:
+            result.heap_api_evidence = _references_heap_api(imports.stdout)
+        else:
+            logger.warning("无法读取堆分配符号：%s", imports.stderr[:500])
+    return result
+
+
+def _references_heap_api(output: str) -> bool:
+    imports = set()
+    for line in output.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] in {"U", "w"}:
+            symbol = fields[1].split("@", 1)[0].removeprefix("__interceptor_")
+            imports.add(symbol)
+    allocators = {"malloc", "calloc", "realloc", "aligned_alloc", "posix_memalign", "reallocarray"}
+    return "free" in imports and not imports.isdisjoint(allocators)
 
 
 # The reader lives outside timeout's process group. Its open pipe drains even
@@ -127,7 +148,7 @@ exec 4<>/mnt/events
 reader=$!
 result=0
 timeout -v -k 1s "$1" bash -c '
-    export ASAN_OPTIONS=detect_leaks=0
+    export ASAN_OPTIONS=detect_leaks=0:symbolize=0
     exec strace -f -s 160 -tt -T \
         -e trace=process,file,memory,ipc,desc,signal,futex,clock_nanosleep,nanosleep \
         -u runner -o /mnt/events /work/app 2>&3 3>&-
@@ -144,6 +165,28 @@ def _split_trace(raw: str) -> tuple[str, bool]:
     head = raw[:WINDOW_BYTES].rpartition("\n")[0]
     tail = raw[-WINDOW_BYTES:].partition("\n")[2]
     return f"{head}\n{TRACE_GAP}\n{tail}", True
+
+
+def _locate_asan_frames(container, report: str) -> str:
+    """Resolve only the instrumented non-PIE app, after the timed trace ends."""
+    if "ERROR: AddressSanitizer:" not in report:
+        return report
+    app_frame = r"(?m)^[ \t]*#\d+ (0x[0-9a-fA-F]{1,16}) +\(/work/app\+0x[0-9a-fA-F]+\)"
+    frames = list(re.finditer(app_frame, report))[:16]
+    if not frames:
+        return report
+    locations = _exec_bounded(
+        container, ["timeout", "-k", "1s", "2s", "addr2line", "-e", "/work/app",
+                    *(frame[1] for frame in frames)], 4_096, 500,
+    )
+    lines = locations.stdout.splitlines()
+    if locations.exit_code or locations.stdout_truncated or len(lines) != len(frames):
+        return report
+    for frame, line in reversed(list(zip(frames, lines))):
+        match = re.match(r"/work/main\.c:[1-9]\d{0,6}(?=\s|$)", line)
+        if match:
+            report = report[:frame.end()] + " " + match[0] + report[frame.end():]
+    return report[:4_000]
 
 
 def _run_traced(container, stdin: str, timeout: int, compile_log: str) -> SandboxResult:
@@ -178,6 +221,39 @@ def _run_traced(container, stdin: str, timeout: int, compile_log: str) -> Sandbo
     )
 
 
+# A replay UID can execute the binary owned by runner, but cannot modify /work.
+# Normal memory-only cases leave an empty private directory and no child process.
+_LEAK_COMMAND = r"""
+set -e
+dir=$(mktemp -d)
+cd "$dir"
+export HOME="$dir" TMPDIR="$dir" ASAN_OPTIONS=detect_leaks=1
+result=0
+printf '%s' "$2" | timeout -v -k 1s "$1" /work/app || result=$?
+cd /
+rmdir "$dir" 2>/dev/null || true
+exit "$result"
+"""
+
+# No student process may remain while a second case is being prepared. Also
+# check shared writable storage/IPC. Restarting the same container drops its
+# tmpfs and PID/IPC namespaces when a program has left any of these behind.
+_LEAK_CLEAN = r"""
+shopt -s nullglob dotglob
+for proc in /proc/[0-9]*; do
+    [[ "$proc" == /proc/1 || "$proc" == /proc/$$ ]] || exit 1
+done
+files=(/tmp/* /dev/shm/* /dev/mqueue/*)
+(( ${#files[@]} == 0 )) || exit 1
+for table in /proc/sysvipc/{shm,sem,msg}; do
+    if [[ -r "$table" ]]; then
+        { read -r header && ! read -r entry; } < "$table" || exit 1
+    fi
+done
+exit 0
+"""
+
+
 class SandboxRunner:
     """Share the Docker connection pool, never a student's writable filesystem."""
 
@@ -185,28 +261,43 @@ class SandboxRunner:
         self.client = docker.from_env(timeout=65)
         self.labels = {"proj56.sandbox": "true", "proj56.scope": settings.sandbox_scope}
         self.owner = socket.gethostname()
+        # Compose preserves hostname across 'restart'. A backend container's start time
+        # also works if two runner objects are instantiated in the same live backend.
+        try:
+            self.boot_id = self.client.containers.get(self.owner).attrs["State"]["StartedAt"]
+        except NotFound:
+            self.owner = f"host:{self.owner}"
+            self.boot_id = uuid4().hex
 
     def clean_orphans(self) -> None:
         labels = [f"{key}={value}" for key, value in self.labels.items()]
         for container in self.client.containers.list(all=True, filters={"label": labels}):
             try:
-                if container.status in {"exited", "dead", "created"}:
+                if container.status in {"exited", "dead"}:
                     container.remove()
                     continue
                 owner = container.labels.get("proj56.owner")
-                if owner and owner != self.owner:
+                if not owner or owner.startswith("host:"):
+                    continue
+                if owner == self.owner:
+                    if container.labels.get("proj56.boot_id") != self.boot_id:
+                        container.remove(force=True)
+                else:
                     try:
-                        self.client.containers.get(owner)
+                        backend = self.client.containers.get(owner)
                     except NotFound:
                         container.remove(force=True)
+                    else:
+                        if backend.status in {"exited", "dead"}:
+                            container.remove(force=True)
             except DockerException:
                 logger.warning("清理旧沙箱失败 %s", container.short_id, exc_info=True)
 
     @contextmanager
-    def _container(self, *, trace: bool = True) -> Iterator:
+    def _container(self, *, trace: bool = True, lifetime: int = 60) -> Iterator:
         container = self.client.containers.create(
-            image=settings.sandbox_image, command=["sleep", "60"],
-            labels={**self.labels, "proj56.owner": self.owner},
+            image=settings.sandbox_image, command=["sleep", str(lifetime)],
+            labels={**self.labels, "proj56.owner": self.owner, "proj56.boot_id": self.boot_id},
             network_disabled=True, read_only=True,
             tmpfs={
                 "/work": "rw,exec,nosuid,nodev,size=32m,uid=1000,gid=1000,mode=0711",
@@ -229,25 +320,38 @@ class SandboxRunner:
             except DockerException:
                 logger.warning("沙箱清理失败 %s", container.short_id, exc_info=True)
 
-    def _check_leaks(self, binary: str, stdin: str, timeout: int, result: SandboxResult) -> None:
-        # LeakSanitizer needs ptrace itself. Run the same binary without strace.
-        with self._container(trace=False) as container:
-            _restore_program(container, binary)
-            _write_file(container, "/work/input.txt", stdin)
-            replay = _exec_bounded(
-                container,
-                ["bash", "-c",
-                 'ASAN_OPTIONS=detect_leaks=1 exec timeout -v -k 1s "$1" /work/app < /work/input.txt',
-                 "leak-check", f"{timeout}s"],
-                stdout_limit=0, stderr_limit=4_000,
-            )
-        if replay.exit_code:
-            result.stderr = (replay.stderr + "\n" + result.stderr).strip()[:4_000]
-            result.exit_code = replay.exit_code
-            result.timed_out = "timeout: sending signal" in replay.stderr and replay.exit_code in (124, 137)
-            result.status = "TIMEOUT" if result.timed_out else "RUNTIME_ERROR"
-            if "LeakSanitizer has encountered a fatal error" in replay.stderr:
+    def _check_leaks(self, binary: str, cases: list[tuple[str, SandboxResult]], timeout: int) -> None:
+        index = 0
+        try:
+            with self._container(trace=False, lifetime=60 + len(cases) * (timeout + 2)) as container:
+                needs_binary = True
+                for index, (stdin, result) in enumerate(cases):
+                    if index and _exec_bounded(container, ["bash", "-c", _LEAK_CLEAN], 0, 500).exit_code:
+                        container.restart(timeout=0)
+                        needs_binary = True
+                    if needs_binary:
+                        _restore_program(container, binary)
+                        ready = _exec_bounded(container, ["chmod", "0555", "/work/app"], 0, 500)
+                        if ready.exit_code:
+                            raise DockerException("无法准备泄漏复核程序")
+                        needs_binary = False
+                    uid = 1001 + index
+                    replay = _exec_bounded(
+                        container, ["bash", "-c", _LEAK_COMMAND, "leak-check", f"{timeout}s", stdin],
+                        stdout_limit=0, stderr_limit=4_000, user=f"{uid}:{uid}",
+                    )
+                    if replay.exit_code:
+                        result.stderr = (replay.stderr + "\n" + result.stderr).strip()[:4_000]
+                        result.exit_code = replay.exit_code
+                        result.timed_out = "timeout: sending signal" in replay.stderr and replay.exit_code in (124, 137)
+                        result.status = "TIMEOUT" if result.timed_out else "RUNTIME_ERROR"
+                        if "LeakSanitizer has encountered a fatal error" in replay.stderr:
+                            result.status = "SANDBOX_ERROR"
+        except SANDBOX_ERRORS:
+            logger.exception("独立泄漏复核沙箱不可用")
+            for _, result in cases[index:]:
                 result.status = "SANDBOX_ERROR"
+                result.stderr = (result.stderr + "\n独立泄漏复核沙箱不可用。").strip()
 
     def _check_races(self, binary: str, stdin: str, result: SandboxResult) -> None:
         """Run one small counter case under Helgrind without strace overhead."""
@@ -262,13 +366,14 @@ class SandboxRunner:
             )
         if replay.exit_code == 0:
             result.race_check = "clean"
-        elif replay.exit_code == 77 and "Possible data race" in replay.stderr:
-            result.race_check = "race"
-            result.stderr = replay.stderr
+        elif replay.exit_code == 77:
+            result.race_check = "race" if "Possible data race" in replay.stderr else "lock_error"
         else:
             # Distinguish runtime/tool failure from a confirmed observation.
             result.race_check = "unavailable"
             logger.warning("Helgrind 复核未完成，退出码 %s", replay.exit_code)
+        if replay.stderr:
+            result.stderr = (replay.stderr + "\n" + result.stderr).strip()[:8_000]
 
     def run_cases(
         self, source: str, inputs: list[str], *, check_memory: bool = False,
@@ -296,8 +401,9 @@ class SandboxRunner:
                     if on_case:
                         on_case(index + 1)
                     result = _run_traced(container, stdin, limit, compilation.compile_output)
-                if check_memory and result.status == "OK":
-                    self._check_leaks(binary, stdin, limit, result)
+                    if check_memory and result.status == "RUNTIME_ERROR":
+                        result.stderr = _locate_asan_frames(container, result.stderr)
+                result.heap_api_evidence = compilation.heap_api_evidence
                 if index == race_case and result.status == "OK":
                     self._check_races(binary, stdin, result)
                 results.append(result)
@@ -306,4 +412,8 @@ class SandboxRunner:
         except SANDBOX_ERRORS:
             logger.exception("Docker 沙箱执行失败")
             results.append(SandboxResult("SANDBOX_ERROR", stderr="沙箱不可用，请联系教师检查服务。"))
+        if check_memory:
+            replay_cases = [(stdin, result) for stdin, result in zip(inputs, results) if result.status == "OK"]
+            if replay_cases:
+                self._check_leaks(binary, replay_cases, limit)
         return results

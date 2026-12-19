@@ -102,6 +102,8 @@ details summary { cursor: pointer; font-weight: 650; }
 .attempt-compare li[data-changed="true"] { background: #edf3ff; }
 .attempt-compare small { grid-column: 1 / -1; color: var(--muted); }
 .attempt-diagnostic { margin-bottom: 10px; padding: 8px; border-radius: 6px; background: #faeaec; color: var(--fail); }
+button.attempt-diagnostic { display: block; width: 100%; text-align: left; text-decoration: underline; }
+.diagnostic-notice:not(:empty) { margin-bottom: 10px; }
 .checks { padding: 0; list-style: none; margin: 0 0 12px; }
 .check { display: grid; grid-template-columns: 48px 1fr; align-items: baseline; gap: 6px; padding: 8px 0; border-bottom: 1px solid #edf0f5; }
 .check strong { font-size: 12px; }

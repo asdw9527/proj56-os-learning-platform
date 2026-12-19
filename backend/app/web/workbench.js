@@ -2,6 +2,7 @@ import { initTeacher } from "./teacher.js";
 import { processDemos } from "./demos.js";
 import { listAttempts, saveAttempt, submissionEvents } from "./submissions.js";
 import { diagnosticLabel, feedbackSource } from "./diagnostics.js";
+import { applyEditorEdit, lineRange, matchesAttempt, sourceDigest } from "./editor.js";
 
 const byId = id => document.getElementById(id);
 const statusLabels = {
@@ -143,7 +144,7 @@ function casesFor(data) {
   }];
 }
 
-function renderResult(data, container, { prediction, previous, feedbackPending = false } = {}) {
+function renderResult(data, container, { prediction, previous, feedbackPending = false, onLine } = {}) {
   const overall = data.trace_summary || {};
   const cases = casesFor(data);
   const header = el("div", undefined, "result-header");
@@ -268,10 +269,22 @@ function renderResult(data, container, { prediction, previous, feedbackPending =
     }
     if (trace.diagnostic?.code) {
       const { code, tool, line, column } = trace.diagnostic;
-      const location = Number.isInteger(line) ? "main.c 第 " + line + " 行" +
-        (Number.isInteger(column) ? "第 " + column + " 列" : "") : "";
-      const details = [tool, diagnosticLabel(code), location].filter(Boolean).join(" · ");
-      content.append(el("p", details, "attempt-diagnostic"));
+      const hasLine = Number.isInteger(line) && line > 0;
+      const location = hasLine ? "main.c 第 " + line + " 行" +
+        (Number.isInteger(column) && column > 0 ? "第 " + column + " 列" : "") : "";
+      const tools = { gcc: "GCC", asan: "AddressSanitizer", ubsan: "UBSan", lsan: "LeakSanitizer", helgrind: "Helgrind" };
+      const details = [tools[tool] || tool, diagnosticLabel(code), location].filter(Boolean).join(" · ");
+      if (hasLine && onLine) {
+        const warning = el("p", "", "muted diagnostic-notice");
+        warning.setAttribute("role", "status");
+        const diagnostic = button(details, async () => {
+          warning.textContent = await onLine(line) || "";
+        }, "attempt-diagnostic");
+        diagnostic.title = "定位到当前编辑器第 " + line + " 行";
+        content.append(diagnostic, warning);
+      } else {
+        content.append(el("p", details, "attempt-diagnostic"));
+      }
     }
     if (!checks.length) content.append(el("p", "本次运行没有进入判分。", "muted"));
     const list = el("ul", undefined, "checks");
@@ -326,6 +339,26 @@ function syncEditorScroll() {
   byId("highlight").scrollTop = codeField.scrollTop;
   byId("highlight").scrollLeft = codeField.scrollLeft;
   byId("lineNumbers").parentElement.scrollTop = codeField.scrollTop;
+}
+
+async function selectEditorLine(line, attempt) {
+  const current = codeField.value;
+  if (attempt.submittedSource === undefined && !attempt.digest) {
+    return "这条历史记录无法核对源码版本。请重新提交后定位。";
+  }
+  const matches = await matchesAttempt(current, attempt);
+  if (displayedAttempt !== attempt.data.submission_id) return;
+  if (!matches || current !== codeField.value) {
+    return "当前草稿与本次提交的源码不同。请恢复提交时的代码，或重新提交后定位。";
+  }
+  const range = lineRange(current, line);
+  if (!range) return "诊断的行号超出了源码范围，请核对原始报告。";
+  codeField.focus();
+  codeField.setSelectionRange(...range);
+  const lineHeight = parseFloat(getComputedStyle(codeField).lineHeight);
+  codeField.scrollTop = (line - 0.5) * lineHeight - codeField.clientHeight / 2;
+  codeField.scrollLeft = 0;
+  syncEditorScroll();
 }
 
 function refreshEditor() {
@@ -400,6 +433,7 @@ function showAttempt(item, previous, feedbackPending = false) {
   displayedAttempt = item.data.submission_id;
   resultController = renderResult(item.data, byId("studentResult"), {
     prediction: item.prediction, previous: previous?.data, feedbackPending,
+    onLine: line => selectEditorLine(line, item),
   });
 }
 
@@ -456,19 +490,12 @@ function loadCode(source, announce) {
   }
 }
 
-function applyEditorEdit(replacement, start, end, selectionStart, selectionEnd = selectionStart) {
-  if (codeField.value.length - (end - start) + replacement.length > codeField.maxLength) return;
-  codeField.setRangeText(replacement, start, end, "end");
-  codeField.setSelectionRange(selectionStart, selectionEnd);
-  codeField.dispatchEvent(new Event("input", { bubbles: true }));
-}
-
 function indentSelection(outdent) {
   const source = codeField.value;
   const { selectionStart: start, selectionEnd: end } = codeField;
   const firstLine = start ? source.lastIndexOf("\n", start - 1) + 1 : 0;
   if (!outdent && start === end) {
-    applyEditorEdit("    ", start, end, start + 4);
+    applyEditorEdit(codeField, "    ", start, end, start + 4);
     return;
   }
   const nextLine = source.indexOf("\n", start !== end && source[end - 1] === "\n" ? end - 1 : end);
@@ -477,11 +504,11 @@ function indentSelection(outdent) {
   const adjusted = selected.split("\n").map(line => outdent ? line.replace(/^(?: {1,4}|\t)/, "") : "    " + line);
   const replacement = adjusted.join("\n");
   if (start === end) {
-    applyEditorEdit(replacement, firstLine, lastLine, Math.max(firstLine, start + replacement.length - selected.length));
+    applyEditorEdit(codeField, replacement, firstLine, lastLine, Math.max(firstLine, start + replacement.length - selected.length));
     return;
   }
   const tail = end > lastLine ? 1 : 0;
-  applyEditorEdit(replacement, firstLine, lastLine, firstLine, firstLine + replacement.length + tail);
+  applyEditorEdit(codeField, replacement, firstLine, lastLine, firstLine, firstLine + replacement.length + tail);
 }
 
 codeField.addEventListener("input", () => {
@@ -511,7 +538,7 @@ codeField.addEventListener("keydown", event => {
     const { selectionStart: start, selectionEnd: end, value } = codeField;
     const before = value.slice(start ? value.lastIndexOf("\n", start - 1) + 1 : 0, start);
     const indent = before.match(/^[ \t]*/)[0] + (before.trimEnd().endsWith("{") ? "    " : "");
-    applyEditorEdit("\n" + indent, start, end, start + indent.length + 1);
+    applyEditorEdit(codeField, "\n" + indent, start, end, start + indent.length + 1);
   }
 });
 byId("predictionText").addEventListener("input", event => saveDraft("prediction", event.target.value));
@@ -546,13 +573,15 @@ byId("runBtn").addEventListener("click", async () => {
   const owner = studentId();
   const prediction = byId("predictionText").value;
   const problemId = currentProblem.id;
+  const submittedSource = codeField.value;
+  const digest = sourceDigest(submittedSource);
   const previous = listAttempts(problemId, owner)[0];
   let latest;
   let feedbackPending = false;
   try {
     for await (const event of submissionEvents({
       problem_id: problemId,
-      source_code: codeField.value,
+      source_code: submittedSource,
       student_id: owner,
     })) {
       if (event.type === "progress") {
@@ -562,8 +591,8 @@ byId("runBtn").addEventListener("click", async () => {
         }[event.stage] || "正在评测…") + total;
       } else if (event.type === "result") {
         feedbackPending = Boolean(event.feedback_pending);
-        latest = { data: event.data, prediction, createdAt: new Date().toISOString() };
-        saveAttempt(latest.data, owner, prediction, latest.createdAt);
+        latest = { data: event.data, prediction, createdAt: new Date().toISOString(), submittedSource, digest: await digest };
+        saveAttempt(latest, owner);
         refreshHistory(latest.data.submission_id);
         showAttempt(latest, previous, feedbackPending);
         byId("studentResult").removeAttribute("aria-busy");
@@ -572,7 +601,7 @@ byId("runBtn").addEventListener("click", async () => {
       } else if (event.type === "feedback" && latest) {
         feedbackPending = false;
         latest.data.ai_feedback = event.ai_feedback;
-        saveAttempt(latest.data, owner, prediction, latest.createdAt);
+        saveAttempt(latest, owner);
         if (displayedAttempt === latest.data.submission_id) resultController.setFeedback(event.ai_feedback);
       } else if (event.type === "error") {
         throw new Error(typeof event.detail === "string" ? event.detail : "评测服务请求失败。");

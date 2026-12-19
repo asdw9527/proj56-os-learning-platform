@@ -58,7 +58,7 @@ def sanitize_diagnostic(diagnostic: Diagnostic | None) -> Diagnostic:
         safe: Diagnostic = {"category": "compile", "tool": "gcc", "code": code}
     elif code in MEMORY_CODES:
         safe = {"category": "memory", "tool": MEMORY_CODES[code][0], "code": code}
-    elif code == "HELGRIND_DATA_RACE":
+    elif code in {"HELGRIND_DATA_RACE", "HELGRIND_LOCK_ERROR"}:
         safe = {"category": "thread", "tool": "helgrind", "code": code}
     else:
         return {}
@@ -150,6 +150,12 @@ def enrich_trace(trace: TraceSummary, result: SandboxResult, problem_id: str) ->
         # Ignore the thread creation stacks before the conflicting access.
         report = result.stderr.partition("Possible data race")[2].partition("This conflicts")[0]
         diagnostic = _with_location("HELGRIND_DATA_RACE", report.replace(")", " "))
+    elif problem_id == "thread_mutex_sync" and result.race_check == "lock_error":
+        # Thread announcements can reference a creation site unrelated to the bad lock.
+        finding = re.search(r"Thread #\d+:? (?!was created|is the program)", result.stderr)
+        report = result.stderr[finding.start():] if finding else ""
+        report = re.split(r"--------|Lock at .* was first observed", report, maxsplit=1)[0]
+        diagnostic = _with_location("HELGRIND_LOCK_ERROR", report.replace(")", " "))
     else:
         diagnostic = {}
     code = diagnostic.get("code")

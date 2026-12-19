@@ -179,6 +179,45 @@ int main(void) {
           f"未定位 Helgrind 报告的冲突访问 · {race_diag}")
     print("无锁计数反例被 Helgrind 识别，已定位到学生源码行。", flush=True)
 
+    held_lock = fixture_variant(FIXTURES / "thread_mutex_sync.c", "return 0;",
+                                "pthread_mutex_lock(&counter_lock); return 0;")
+    locked = submit(base_url, "thread_mutex_sync", held_lock, "smoke-negative-lock")
+    check(locked["status"] == "FAILED" and
+          locked["trace_summary"]["diagnostic"].get("code") == "HELGRIND_LOCK_ERROR" and
+          "still holds" in locked["stderr"], "线程退出时持锁应保留 Helgrind 报告，归入锁使用错误。")
+    check_outcome(locked, "race_check", "failed")
+
+    bad_unlock = fixture_variant(FIXTURES / "thread_mutex_sync.c", "return 0;",
+                                 "pthread_mutex_unlock(&counter_lock); return 0;")
+    unlocked = submit(base_url, "thread_mutex_sync", bad_unlock, "smoke-negative-unlock")
+    unlock_diag = unlocked["trace_summary"]["diagnostic"]
+    check(unlocked["status"] == "FAILED" and unlock_diag.get("code") == "HELGRIND_LOCK_ERROR"
+          and unlock_diag.get("line") and "unlocked" in unlocked["stderr"],
+          f"解锁错误应定位到源码行并保留报告 · {unlock_diag}")
+    print("持锁退出和错误解锁均判为锁操作异常。", flush=True)
+
+    sum_only = '#include <stdio.h>\nint main(void) { int n; if (scanf("%d", &n) != 1) return 1; ' \
+               'printf("SUM=%d\\n", n * (n + 1) / 2); return 0; }'
+    memory = submit(base_url, "mem_safe_alloc", sum_only, "smoke-negative-heap")
+    check(memory["status"] == "FAILED", "输出正确但缺少堆分配、释放引用应判失败。")
+    check_outcome(memory, "stdout", "passed")
+    check_outcome(memory, "heap_api", "failed")
+
+    static_only = (
+        '#include <stdio.h>\nstatic int values[10001];\n'
+        'int main(void) { int n, sum = 0; if (scanf("%d", &n) != 1) return 1; '
+        'for (int i = 0; i < n; ++i) { values[i] = i + 1; sum += values[i]; } '
+        'printf("SUM=%d\\n", sum); return 0; }\n'
+    )
+    static_result = submit(base_url, "mem_safe_alloc", static_only, "smoke-negative-static")
+    for incorrect in (memory, static_result):
+        cases = incorrect["trace_summary"]["case_results"]
+        check(len(cases) == 4 and all(c["status"] == "FAILED" for c in cases), "应在四个用例中识别缺少堆分配。")
+        for case in cases:
+            check_outcome(case | {"problem_id": "mem_safe_alloc"}, "stdout", "passed")
+            check_outcome(case | {"problem_id": "mem_safe_alloc"}, "heap_api", "failed")
+    print("公式与静态数组全部输出正确，堆分配检查均未通过。", flush=True)
+
     memory_sources = (
         ("UBSAN_INTEGER_OVERFLOW", EXAMPLES / "mem_overflow.c"),
         ("ASAN_HEAP_BUFFER_OVERFLOW", EXAMPLES / "mem_bounds_failure.c"),
@@ -187,6 +226,9 @@ int main(void) {
     for code, path in memory_sources:
         memory = submit(base_url, "mem_safe_alloc", path.read_text(encoding="utf-8"), "smoke-negative-memory")
         diagnostic = memory["trace_summary"].get("diagnostic") or {}
+        if code == "ASAN_HEAP_BUFFER_OVERFLOW":
+            check(diagnostic.get("line") == 18 and not memory["timed_out"],
+                  f"越界反例需要定位第 18 行 · {diagnostic} · {memory['status']}")
         check(
             memory["status"] in {"FAILED", "RUNTIME_ERROR"} and diagnostic.get("code") == code,
             f"内存诊断预期 {code} · {memory['status']} · {diagnostic} · {memory.get('stderr', '')[:300]}",
@@ -221,6 +263,9 @@ int main(void) {
     check(shared["status"] == "FAILED" and shared["exit_code"] == 0, "匿名私有映射应判失败。")
     check_outcome(shared, "children_reaped", "passed")
     check_outcome(shared, "shared_mapping", "failed")
+    mapping_ids = shared["ai_feedback"]["evidence_ids"].get("level_1_symptom", [])
+    check(any(event["id"] in mapping_ids and event["syscall"] == "mmap" and "MAP_PRIVATE" in event["args"]
+              for event in shared["trace_summary"]["timeline"]), "私有映射提示必须关联错误的 mmap 事件。")
     print("线程、内存、文件、管道、轮转和共享内存反例通过验收。", flush=True)
 
 
@@ -331,6 +376,8 @@ int main(void) {
         if lab.id == "thread_mutex_sync":
             single = next(case for case in cases if case["id"] == "single")
             check_outcome(single | {"problem_id": lab.id}, "race_check", "passed")
+        if lab.id == "mem_safe_alloc":
+            check_outcome(result, "heap_api", "passed")
 
     started = monotonic()
     timed_out = submit(

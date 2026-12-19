@@ -51,6 +51,7 @@ async def lifespan(app: FastAPI):
     state.slots = asyncio.Semaphore(settings.sandbox_max_concurrency)
     state.probe_lock = asyncio.Lock()
     state.probe_until = 0.0
+    state.reprobe = None
     try:
         await asyncio.to_thread(state.runner.clean_orphans)
         await check_sandbox(state)
@@ -58,6 +59,8 @@ async def lifespan(app: FastAPI):
     finally:
         if state.jobs:
             await asyncio.gather(*state.jobs, return_exceptions=True)
+        if state.reprobe is not None:
+            await state.reprobe
         state.runner.client.close()
 
 
@@ -93,6 +96,13 @@ async def check_sandbox(state) -> None:
         if probe.status != "OK" or probe.stdout.strip() != "ready" or not trace.main_pid:
             raise HTTPException(503, "沙箱编译、执行或轨迹自检失败。")
         state.probe_until = monotonic() + 60
+
+
+async def reprobe_after_error(state) -> None:
+    try:
+        await check_sandbox(state)
+    except Exception:
+        logger.warning("沙箱异常后的就绪自检失败", exc_info=True)
 
 
 @app.get("/ready")
@@ -143,12 +153,13 @@ def evaluate(req: SubmitRequest, runner: SandboxRunner, on_case) -> tuple[Submis
             if problem.id not in {"thread_mutex_sync", "thread_lock_order"}:
                 trace.events.clear()
         diagnostic = enrich_trace(trace, result, problem.id)
-        status, checks = grade_submission(problem, result.status, result.stdout, trace, case=case)
+        status, checks = grade_submission(problem, result.status, result.stdout, trace, case=case,
+                                          heap_api_evidence=result.heap_api_evidence)
         if result.race_check:
-            outcomes = {"clean": "passed", "race": "failed", "unavailable": "unavailable"}
-            checks.append(GradingCheck("race_check", "Helgrind 复核运行未发现数据竞争",
+            outcomes = {"clean": "passed", "race": "failed", "lock_error": "failed", "unavailable": "unavailable"}
+            checks.append(GradingCheck("race_check", "Helgrind 复核数据竞争和锁使用",
                                        outcomes[result.race_check]))
-            if result.race_check == "race":
+            if result.race_check in {"race", "lock_error"}:
                 status = "FAILED"
             elif result.race_check == "unavailable" and status == "PASSED":
                 status = "TRACE_ERROR"
@@ -174,11 +185,13 @@ def evaluate(req: SubmitRequest, runner: SandboxRunner, on_case) -> tuple[Submis
         }
         runs.append((result, trace, checks, case_result, case, hint_links))
 
-    # Prefer confirmed race evidence over a non-deterministic wrong count.
-    primary_run = next((run for run in runs if run[0].race_check == "race"), None)
-    sandbox_res, trace_summary, grading_checks, primary, primary_case, hint_links = (
-        primary_run or next((run for run in runs if run[3]["status"] != "PASSED"), runs[0])
+    # A failed sandbox needs a reprobe even when an earlier case had wrong output.
+    primary_run = (
+        next((run for run in runs if run[3]["status"] == "SANDBOX_ERROR"), None)
+        or next((run for run in runs if run[0].race_check in {"race", "lock_error"}), None)
+        or next((run for run in runs if run[3]["status"] != "PASSED"), runs[0])
     )
+    sandbox_res, trace_summary, grading_checks, primary, primary_case, hint_links = primary_run
     final_status = primary["status"]
     passed = final_status == "PASSED"
     trace_data = {
@@ -269,6 +282,8 @@ async def run_job(state, req: SubmitRequest, events: asyncio.Queue) -> None:
             record, data, model_args = await asyncio.to_thread(evaluate, req, state.runner, on_case)
         if data["status"] == "SANDBOX_ERROR":
             state.probe_until = 0.0
+            if state.reprobe is None or state.reprobe.done():
+                state.reprobe = asyncio.create_task(reprobe_after_error(state))
         data["submission_id"] = await asyncio.to_thread(store_submission, record)
         events.put_nowait({"type": "result", "data": data, "feedback_pending": bool(model_args)})
         if model_args:

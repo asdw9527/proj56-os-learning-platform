@@ -66,8 +66,8 @@ function compactResult(data) {
   };
 }
 
-export function saveAttempt(data, studentId, prediction, createdAt = new Date().toISOString()) {
-  const saved = { studentId, prediction: prediction.slice(0, 1600), createdAt, data: compactResult(data) };
+export function saveAttempt({ data, prediction, createdAt, digest }, studentId) {
+  const saved = { studentId, prediction: prediction.slice(0, 1600), createdAt, digest, data: compactResult(data) };
   attempts = [saved, ...attempts.filter(item =>
     item.studentId !== studentId || item.data.problem_id !== data.problem_id ||
     item.data.submission_id !== data.submission_id)];

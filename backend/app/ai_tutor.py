@@ -18,8 +18,8 @@ SYSTEM_PROMPT = """你是一名操作系统课程助教。测试事实和规则�
 level_3_direction（一段启发学生自己检查的中文）和 evidence_ids（以这两个层级为键的对象）。
 严格按 reply_template 的格式输出。原样复制其中的 evidence_ids 对象和两个数组，包括空数组。
 结合运行事实，提出能让学生自己验证预测的问题，每一层只写一两句话。不要照抄原理和方向。
-可以引用系统调用名称，例如 waitpid，并可使用行内反引号标注单个名称。
-编译器或内存检查器给出的类别和源码行号属于诊断信息。未给出具体源码行时，避免推测行号。
+可以用单个反引号标注系统调用名称、文件位置、事件编号、返回值、标志组合或术语，每处至多 32 个字符。
+编译器、内存或线程检查器给出的类别和源码行号属于诊断信息。未给出具体源码行时，避免推测行号。
 不要复述隐藏用例输出、给出实现代码、完整算法步骤或直接可提交的答案。
 """
 MODEL_LEVELS = ("level_2_concept", "level_3_direction")
@@ -29,7 +29,13 @@ CODE_OUTPUT = re.compile(
     r"""(?:^|\n)\s*(?:return|goto|break|continue)\b[^;\n]*;|"""
     r"""\b[a-zA-Z_]\w*\s*\([^()\n]*\)\s*;"""
 )
-INLINE_NAME = re.compile(r"\x60([A-Za-z_][A-Za-z_0-9]*(?:\(\))?)\x60")
+INLINE_LABEL = re.compile(r"(?<!\x60)\x60([^\x60{};\r\n]{1,32})\x60(?!\x60)")
+# A short code fragment can still give away the implementation. Allow API
+# names with empty parentheses but not a call with concrete arguments.
+INLINE_CODE = re.compile(
+    r"[A-Za-z_][A-Za-z_0-9]*\s*\(\s*[^)\s]|\+\+|--|"
+    r"^\s*(?:return|goto|break|continue)\b|(?<![=!<>])=(?!=)"
+)
 EVENT_ID = re.compile(r"[A-Za-z0-9_-]{1,48}")
 EVENT_VALUE = re.compile(r"[A-Za-z0-9_:.+-]{1,64}")
 
@@ -94,11 +100,25 @@ def rule_based_feedback(
     failed_checks = {check.id for check in grading_checks if check.outcome == "failed"}
     if "race_check" in failed_checks:
         location = f"（学生源码第 {diagnostic['line']} 行）" if "line" in diagnostic else ""
+        if diagnostic.get("code") == "HELGRIND_LOCK_ERROR":
+            return {
+                "source": "rule_fallback",
+                "level_1_symptom": f"Helgrind 在独立复核中报告锁使用异常{location}。",
+                "level_2_concept": "互斥锁的状态与持有线程有关，线程退出时也需要妥善处理仍持有的锁。",
+                "level_3_direction": "沿各线程的正常和提前退出路径核对加锁、解锁时的持有者和顺序。",
+            }
         return {
             "source": "rule_fallback",
             "level_1_symptom": f"Helgrind 在独立复核中报告可能存在数据竞争{location}。",
             "level_2_concept": "即使某次计数恰好正确，两个线程缺少同步的冲突访问也可能丢失更新。",
             "level_3_direction": "对照报告中的两处访问，检查读、修改和写回是否由同一把锁保护。",
+        }
+    if "heap_api" in failed_checks:
+        return {
+            "source": "rule_fallback",
+            "level_1_symptom": "在程序的符号检查中未同时找到堆分配和释放接口。",
+            "level_2_concept": "动态数组需要按实际输入分配堆空间，最后一次使用后释放这块空间。",
+            "level_3_direction": "从读入元素个数开始，检查数组的存储来自哪里，以及哪条路径负责释放它。",
         }
     if problem.id == "sched_round_robin" and "stdout" in failed_checks:
         return {
@@ -147,8 +167,8 @@ def rule_based_feedback(
         return {
             "source": "rule_fallback",
             "level_1_symptom": "父进程没有建立题目要求的可读写匿名共享映射。",
-            "level_2_concept": "父子进程看到相同的虚拟地址时，修改是否相互可见取决于映射的共享方式。",
-            "level_3_direction": "在创建子进程前的 mmap 事件中，分别检查访问权限和进程间共享标志。",
+            "level_2_concept": "fork 后父子进程各有独立的虚拟地址空间。子进程继承父进程已有的映射，写入能否相互可见取决于该映射的共享方式。",
+            "level_3_direction": "只看父进程在 fork 之前的 mmap 事件。根据其中的映射标志，预测子进程写入后父进程能读到什么。",
         }
     if {"shared_unmapped", "shared_child_observation"} & failed_checks:
         return {
@@ -265,9 +285,16 @@ def _validate_model_feedback(
         permitted = candidates.get(level, [])
         if not isinstance(value, str) or not 8 <= len(value.strip()) <= 240:
             raise _FeedbackRejected("invalid_text")
-        if CODE_OUTPUT.search(INLINE_NAME.sub(r"\1", value)):
+        if "\x60\x60\x60" in value or any(
+            not label.strip() or INLINE_CODE.search(label) for label in INLINE_LABEL.findall(value)
+        ):
             raise _FeedbackRejected("invalid_text")
-        if expected_stdout and any(line in value for line in expected_stdout.splitlines() if len(line) >= 8):
+        plain_text = INLINE_LABEL.sub(r"\1", value)
+        if CODE_OUTPUT.search(plain_text):
+            raise _FeedbackRejected("invalid_text")
+        if expected_stdout and any(
+            line in plain_text or line in value for line in expected_stdout.splitlines() if len(line) >= 8
+        ):
             raise _FeedbackRejected("answer_disclosure")
         if (not isinstance(ids, list) or len(ids) > MODEL_MAX_EVIDENCE
                 or any(not isinstance(item, str) or item not in permitted for item in ids)
@@ -351,6 +378,21 @@ async def generate_ai_feedback(
                 content = resp.json()["choices"][0]["message"]["content"]
                 parsed = json.loads(content)
         hints, links = _validate_model_feedback(parsed, candidates, expected_stdout)
+        if problem.id == "mmap_shared_memory":
+            # Reject known misconceptions observed during the MAP_PRIVATE review.
+            for hint in hints.values():
+                plain = re.sub(r"[\s\x60]", "", hint)
+                same_space = re.search(
+                    r"(?<!不)(?<!未)(?<!非)(?:共享|共用)(?:同一[个片]?|相同的?)?(?:虚拟)?地址空间", plain
+                )
+                child_flags = re.search(
+                    r"子进程(?:应当?|需要?|是否|检查|确认){1,4}[^。？！]{0,10}设置[^。？！]{0,6}MAP_", plain
+                )
+                private_as_shared = re.search(
+                    r"共享映射[，,]?(?:其)?(?:标志|模式)(?:位)?(?:为|是)MAP_PRIVATE", plain
+                )
+                if same_space or child_flags or private_as_shared:
+                    raise _FeedbackRejected("mapping_concept")
     except (TimeoutError, httpx.TimeoutException):
         return {**fallback, "ai_status": "fallback", "ai_fallback_reason": "timeout"}
     except httpx.HTTPStatusError:

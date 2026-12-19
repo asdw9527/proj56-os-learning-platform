@@ -34,6 +34,8 @@ class EvaluationCase:
     trace: str = ""
     log: str = ""
     check: str = ""
+    race_check: str = ""
+    evidence_syscall: str = ""
 
 
 CASES = (
@@ -51,6 +53,11 @@ CASES = (
     EvaluationCase("mutex-wait", "thread_lock_order", "TIMEOUT", "两个线程在 futex 等待。轨迹未提供锁持有关系。",
                    '101 12:00:00.010000 futex(0x10, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>\n'
                    '102 12:00:00.020000 futex(0x20, FUTEX_WAIT_PRIVATE, 2, NULL <unfinished ...>'),
+    EvaluationCase("helgrind-data-race", "thread_mutex_sync", "FAILED", "Helgrind 复核报告计数器冲突访问。",
+                   log="==266== Possible data race during write of size 4 by thread #2\n"
+                       "==266==    at 0x123: worker (main.c:18)\n"
+                       "==266== This conflicts with a previous read by thread #3",
+                   check="race_check", race_check="race"),
     EvaluationCase("process-wait", "proc_fork_wait", "TIMEOUT", "主进程的等待调用仍未完成。",
                    '100 12:00:00.010000 wait4(101,  <unfinished ...>'),
     EvaluationCase("compile-header", "proc_fork_wait", "COMPILE_ERROR", "GCC 指出第 6 行缺少头文件。",
@@ -67,6 +74,9 @@ CASES = (
                    log="==266==ERROR: LeakSanitizer: detected memory leaks\n #1 0x123 in main /work/main.c:12:8"),
     EvaluationCase("wrong-rr-result", "sched_round_robin", "FAILED", "调度模拟的测试结果不符，输入和预期输出留在评测端。",
                    check="stdout"),
+    EvaluationCase("private-mmap", "mmap_shared_memory", "FAILED", "父进程成功建立可读写匿名映射，标志为 MAP_PRIVATE。",
+                   '100 12:00:00.010000 mmap(NULL, 4, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0) = 0x7f00',
+                   check="shared_mapping", evidence_syscall="mmap"),
 )
 
 HINT_FIELDS = ("level_1_symptom", "level_2_concept", "level_3_direction", "evidence_ids")
@@ -84,10 +94,11 @@ async def evaluate_case(case, use_model):
     problem = PROBLEMS[case.lab]
     trace = parse_strace_log(case.trace, case.status == "TIMEOUT", 1)
     diagnostic_result = SimpleNamespace(
-        status=case.status, stderr=case.log, compile_output=case.log,
+        status=case.status, stderr=case.log, compile_output=case.log, race_check=case.race_check,
     )
     diagnostic = enrich_trace(trace, diagnostic_result, case.lab)
-    checks = [GradingCheck(case.check, case.condition, "failed")] if case.check else []
+    evidence_ids = tuple(event["id"] for event in trace.events if event["syscall"] == case.evidence_syscall)
+    checks = [GradingCheck(case.check, case.condition, "failed", evidence_ids)] if case.check else []
     rule = rule_based_feedback(problem, False, case.status, trace, checks, diagnostic=diagnostic)
     rule["evidence_ids"] = hint_evidence(trace, checks)
     observations = [

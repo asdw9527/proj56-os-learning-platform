@@ -5,7 +5,13 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
-from fastapi import HTTPException
+try:
+    from fastapi import HTTPException
+    import pydantic_settings
+except ModuleNotFoundError as exc:
+    if exc.name not in {"fastapi", "pydantic", "pydantic_settings"}:
+        raise
+    raise unittest.SkipTest(f"Install backend requirements to run admission tests ({exc.name})") from exc
 
 from app.admission import Admission
 from app.config import settings

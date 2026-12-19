@@ -3,7 +3,9 @@ FROM python:3.11-slim
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+ARG PIP_INDEX_URL=
+RUN if [ -z "$PIP_INDEX_URL" ]; then unset PIP_INDEX_URL; fi && \
+    pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
 

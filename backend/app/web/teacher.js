@@ -145,6 +145,7 @@ export function initTeacher({ problems, renderResult }) {
   const notice = byId('teacherNotice');
   const content = byId('teacherContent');
   const statsContainer = byId('teacherStats');
+  const refreshButton = byId('teacherRefresh');
   const filters = byId('teacherFilters');
   const problemSelect = byId('teacherProblem');
   const studentInput = byId('teacherStudent');
@@ -159,6 +160,7 @@ export function initTeacher({ problems, renderResult }) {
   let offset = 0;
   let recordsRequest = 0;
   let detailRequest = 0;
+  let session = 0;
 
   setOptions(problemSelect, '全部实验', problems.map(problem => [problem.id, problem.title]));
   setOptions(statusSelect, '全部结果', Object.entries(statusLabels));
@@ -176,6 +178,7 @@ export function initTeacher({ problems, renderResult }) {
   }
 
   function lock() {
+    session++;
     token = '';
     tokenInput.value = '';
     recordsRequest++;
@@ -185,7 +188,24 @@ export function initTeacher({ problems, renderResult }) {
     records.replaceChildren();
     detail.replaceChildren();
     statsContainer.replaceChildren();
+    filters.reset();
+    setOptions(issueSelect, '全部诊断', []);
+    page.textContent = '';
+    refreshButton.disabled = false;
     notice.textContent = '';
+  }
+
+  function showStats(stats) {
+    const labs = stats.labs.map(lab => [lab.problem_id, lab.title]);
+    const issues = stats.issues.map(issue => [issue.id, issueName(issue.id)]);
+    setOptions(problemSelect, '全部实验', labs);
+    setOptions(issueSelect, '全部诊断', issues);
+    renderStats(statsContainer, stats, id => {
+      filters.reset();
+      issueSelect.value = id;
+      offset = 0;
+      loadRecords();
+    });
   }
 
   async function showDetail(id) {
@@ -238,10 +258,12 @@ export function initTeacher({ problems, renderResult }) {
         : '0 条提交';
       prev.disabled = result.offset === 0;
       next.disabled = result.total <= result.offset + result.limit;
+      return true;
     } catch (error) {
       if (request !== recordsRequest) return;
       records.replaceChildren(node('p', error.message, 'teacher-empty'));
       page.textContent = '';
+      return false;
     }
   }
 
@@ -251,6 +273,7 @@ export function initTeacher({ problems, renderResult }) {
       notice.textContent = '请输入教师口令。';
       return;
     }
+    session++;
     token = tokenInput.value;
     tokenInput.disabled = true;
     const submitButton = login.querySelector('[type=submit]');
@@ -258,21 +281,12 @@ export function initTeacher({ problems, renderResult }) {
     notice.textContent = '正在验证教师口令…';
     try {
       const stats = await fetchTeacher('/stats');
-      const labs = stats.labs.map(lab => [lab.problem_id, lab.title]);
-      const issues = stats.issues.map(issue => [issue.id, issueName(issue.id)]);
-      setOptions(problemSelect, '全部实验', labs);
-      setOptions(issueSelect, '全部诊断', issues);
-      renderStats(statsContainer, stats, id => {
-        filters.reset();
-        issueSelect.value = id;
-        offset = 0;
-        loadRecords();
-      });
+      showStats(stats);
       login.hidden = true;
       content.hidden = false;
       offset = 0;
       notice.textContent = '';
-      await loadRecords();
+      loadRecords();
     } catch (error) {
       lock();
       notice.textContent = error.message;
@@ -280,6 +294,30 @@ export function initTeacher({ problems, renderResult }) {
       tokenInput.value = '';
       tokenInput.disabled = false;
       if (submitButton) submitButton.disabled = false;
+    }
+  });
+  refreshButton.addEventListener('click', async () => {
+    const currentSession = session;
+    refreshButton.disabled = true;
+    notice.textContent = '正在刷新数据…';
+    try {
+      const [stats, recordsLoaded] = await Promise.all([fetchTeacher('/stats'), loadRecords()]);
+      if (session !== currentSession) return;
+      const oldProblem = problemSelect.value;
+      const oldIssue = issueSelect.value;
+      showStats(stats);
+      let updated = recordsLoaded;
+      if (oldProblem !== problemSelect.value || oldIssue !== issueSelect.value) {
+        offset = 0;
+        updated = await loadRecords();
+      }
+      if (session === currentSession) {
+        notice.textContent = updated === false ? '统计已刷新，提交记录读取失败，请重试。' : '教学数据已刷新。';
+      }
+    } catch (error) {
+      if (session === currentSession) notice.textContent = error.message;
+    } finally {
+      if (session === currentSession) refreshButton.disabled = false;
     }
   });
   filters.addEventListener('submit', event => {

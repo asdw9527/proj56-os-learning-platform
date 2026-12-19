@@ -58,6 +58,29 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(self.diagnose(stderr=stderr, problem="proc_fork_wait")[0], {})
         self.assertEqual(sanitize_diagnostic({"code": "SENTINEL", "line": 9}), {})
 
+    def test_lock_diagnostic_skips_thread_announcement_location(self):
+        result = SimpleNamespace(status="OK", race_check="lock_error", stderr=(
+            "==72== Thread #2 was created\n==72== by main (main.c:41)\n"
+            "==72== Thread #2: Exiting thread still holds 1 lock\n"
+            "==72== by worker (main.c:12)\n"
+        ))
+        trace = TraceSummary()
+        finding = enrich_trace(trace, result, "thread_mutex_sync")
+        self.assertEqual(finding, {"category": "thread", "code": "HELGRIND_LOCK_ERROR",
+                                   "tool": "helgrind", "line": 12})
+        self.assertIn(finding["code"], trace.diagnostic_tags)
+
+    def test_unlock_error_location_is_not_lock_creation_site(self):
+        result = SimpleNamespace(status="OK", race_check="lock_error", stderr=(
+            "==72== Thread #1 unlocked a not-locked lock at 0x10C040\n"
+            "==72==    by main (main.c:29)\n"
+            "==72== Lock at 0x10C040 was first observed\n==72== by worker (main.c:10)\n"
+        ))
+        finding = enrich_trace(TraceSummary(), result, "thread_mutex_sync")
+        self.assertEqual(finding["line"], 29)
+        result.stderr = result.stderr.replace("main.c:29", "libc.c:29")
+        self.assertNotIn("line", enrich_trace(TraceSummary(), result, "thread_mutex_sync"))
+
 
 if __name__ == "__main__":
     unittest.main()

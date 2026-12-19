@@ -86,7 +86,7 @@ class ProcessGradingTests(unittest.TestCase):
         self.assertEqual(checks[-1].outcome, "unavailable")
 
     def test_other_experiment_still_grades_standard_output(self):
-        problem = PROBLEMS["mem_safe_alloc"]
+        problem = PROBLEMS["sched_round_robin"]
         status, checks = grade_submission(problem, "OK", problem.expected_stdout, TraceSummary())
         self.assertEqual(status, "PASSED")
         self.assertEqual([check.id for check in checks], ["stdout"])

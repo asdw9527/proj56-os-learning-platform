@@ -267,6 +267,7 @@ def _shared_memory_checks(trace: TraceSummary, expected: str) -> list[GradingChe
     writes = _payload_writes(parent_events, "1")
     children = set(trace.process_lifecycle["child_pids"])
     best: list[GradingCheck] = []
+    private_mapping = None
     for index, event in enumerate(parent_events):
         if event["syscall"] not in {"mmap", "mmap2"} or not ADDRESS.fullmatch(event["result"]):
             continue
@@ -276,7 +277,7 @@ def _shared_memory_checks(trace: TraceSummary, expected: str) -> list[GradingChe
         if not {"PROT_READ", "PROT_WRITE"}.issubset(args[2].split("|")):
             continue
         flags = set(args[3].split("|"))
-        if "MAP_SHARED" not in flags or not {"MAP_ANONYMOUS", "MAP_ANON"} & flags:
+        if not {"MAP_ANONYMOUS", "MAP_ANON"} & flags:
             continue
 
         children_after_map = {
@@ -294,6 +295,11 @@ def _shared_memory_checks(trace: TraceSummary, expected: str) -> list[GradingChe
             entry for entry in later[:unmap_index]
             if entry["kind"] == "reap" and entry.get("child_pid") in children_after_map
         ), None)
+        if "MAP_SHARED" not in flags:
+            # Avoid citing unrelated anonymous mappings from the dynamic loader.
+            if "MAP_PRIVATE" in flags and reap and unmap:
+                private_mapping = event
+            continue
         observed = (
             reap is not None and _stdout_matches(writes, expected)
             and all(_event_number(item) > _event_number(reap) for item in writes)
@@ -306,7 +312,12 @@ def _shared_memory_checks(trace: TraceSummary, expected: str) -> list[GradingChe
             check.outcome == "passed" for check in best
         ):
             best = candidate
-    return best or _shared_memory_outcomes(None, None, False, [])
+    if best:
+        return best
+    missing = _shared_memory_outcomes(None, None, False, [])
+    if private_mapping:
+        missing[0] = _checked("shared_mapping", missing[0].label, False, _event_ids([private_mapping]))
+    return missing
 
 
 def _event_number(event: dict[str, str]) -> int:
@@ -328,7 +339,8 @@ def _shared_memory_outcomes(
 
 
 def grade_submission(
-    problem: OSProblem, run_status: str, stdout: str, trace: TraceSummary, case: LabCase | None = None
+    problem: OSProblem, run_status: str, stdout: str, trace: TraceSummary, case: LabCase | None = None,
+    *, heap_api_evidence: bool | None = None,
 ) -> tuple[str, list[GradingCheck]]:
     if run_status != "OK":
         return run_status, []
@@ -337,6 +349,12 @@ def grade_submission(
     actual = stdout.replace("\r\n", "\n").rstrip("\n")
     expected = expected_stdout.replace("\r\n", "\n").rstrip("\n")
     checks = [_checked("stdout", "标准输出符合题目要求", actual == expected)]
+    if problem.id == "mem_safe_alloc":
+        label = "编译产物引用堆分配和释放函数"
+        if heap_api_evidence is None:
+            checks.append(GradingCheck("heap_api", label, "unavailable"))
+            return "TRACE_ERROR", checks
+        checks.append(_checked("heap_api", label, heap_api_evidence))
     if problem.requires_child_reaping:
         lifecycle = trace.process_lifecycle
         if not lifecycle["tracked"]:
